@@ -1,4 +1,7 @@
-use crate::render::{FrameView, RenderAssets, VisualState, current_minute_key, render_lock_frame};
+use crate::render::{
+    BatteryInfo, FrameView, RenderAssets, VisualState, current_minute_key, read_battery_info,
+    render_lock_frame,
+};
 use latch_core::LatchConfig;
 use latch_core::auth::{authenticate_current_user, current_username};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
@@ -57,6 +60,8 @@ struct LatchApp {
     auth_rx: Option<Receiver<Result<String, String>>>,
     dev_timeout: Option<(Instant, Duration)>,
     last_minute: (i32, i32),
+    battery: Option<BatteryInfo>,
+    last_battery_check: Instant,
     dirty: bool,
     should_exit: bool,
     exit_error: Option<String>,
@@ -99,6 +104,8 @@ pub fn run_lock(config: LatchConfig, dev_timeout_secs: Option<u64>) -> Result<()
         auth_rx: None,
         dev_timeout: dev_timeout_secs.map(|s| (Instant::now(), Duration::from_secs(s))),
         last_minute: current_minute_key(),
+        battery: read_battery_info(),
+        last_battery_check: Instant::now(),
         dirty: false,
         should_exit: false,
         exit_error: None,
@@ -235,6 +242,15 @@ impl LatchApp {
             self.dirty = true;
         }
 
+        if self.last_battery_check.elapsed() >= Duration::from_secs(15) {
+            self.last_battery_check = Instant::now();
+            let latest = read_battery_info();
+            if latest != self.battery {
+                self.battery = latest;
+                self.dirty = true;
+            }
+        }
+
         if let Some((started, total)) = self.dev_timeout {
             if started.elapsed() >= total {
                 eprintln!("Gelistirme zaman asimi doldu; kilit guvenli sekilde aciliyor.");
@@ -294,6 +310,8 @@ impl LatchApp {
                 username: &self.username,
                 dot_count,
                 state: self.visual_state,
+                caps_lock: self.modifiers.caps_lock,
+                battery: self.battery,
                 dev_timeout_ratio: ratio,
             };
 
@@ -549,7 +567,11 @@ impl KeyboardHandler for LatchApp {
         modifiers: Modifiers,
         _layout: u32,
     ) {
+        let caps_changed = self.modifiers.caps_lock != modifiers.caps_lock;
         self.modifiers = modifiers;
+        if caps_changed {
+            self.dirty = true;
+        }
     }
 }
 

@@ -12,8 +12,10 @@ use smithay_client_toolkit::reexports::protocols::ext::idle_notify::v1::client::
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::{delegate_registry, delegate_seat, registry_handlers};
-use std::io::ErrorKind;
+use std::fs;
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -47,6 +49,13 @@ struct SeatIdleEntry {
     dpms_notif: ExtIdleNotificationV1,
 }
 
+struct SocketGuard(PathBuf);
+impl Drop for SocketGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 struct DaemonApp {
     registry_state: RegistryState,
     seat_state: SeatState,
@@ -58,8 +67,41 @@ struct DaemonApp {
     config_path: Option<PathBuf>,
     dev_timeout: Option<u64>,
     no_dpms: bool,
+    paused: bool,
     monitors_off: bool,
     lock_child: Option<Child>,
+    should_exit: bool,
+}
+
+pub fn daemon_socket_path() -> PathBuf {
+    if let Some(dir) = std::env::var("XDG_RUNTIME_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+    {
+        return PathBuf::from(dir).join("latch-daemon.sock");
+    }
+    let uid = unsafe { libc::getuid() };
+    PathBuf::from(format!("/tmp/latch-daemon-{uid}.sock"))
+}
+
+pub fn send_daemon_command(cmd: &str) -> Result<String, String> {
+    let path = daemon_socket_path();
+    let mut stream = UnixStream::connect(&path).map_err(|err| {
+        format!(
+            "latch daemon baglantisi kurulamadi ({}): {err}",
+            path.display()
+        )
+    })?;
+    let timeout = Some(Duration::from_secs(1));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    writeln!(stream, "{cmd}").map_err(|err| format!("Komut gonderilemedi: {err}"))?;
+    let mut reader = BufReader::new(stream);
+    let mut response = String::new();
+    reader
+        .read_line(&mut response)
+        .map_err(|err| format!("Yanit okunamadi: {err}"))?;
+    Ok(response.trim().to_owned())
 }
 
 pub fn run_daemon(config: LatchConfig, options: DaemonOptions) -> Result<(), String> {
@@ -76,6 +118,24 @@ pub fn run_daemon(config: LatchConfig, options: DaemonOptions) -> Result<(), Str
     if dpms_secs <= lock_secs {
         return Err("dpms suresi, lock suresinden buyuk olmali.".into());
     }
+
+    let socket_path = daemon_socket_path();
+    if socket_path.exists() {
+        if UnixStream::connect(&socket_path).is_ok() {
+            return Err(format!(
+                "Baska bir latch daemon zaten calisiyor ({}).",
+                socket_path.display()
+            ));
+        }
+        let _ = fs::remove_file(&socket_path);
+    }
+
+    let listener = UnixListener::bind(&socket_path)
+        .map_err(|err| format!("IPC soketi olusturulamadi ({}): {err}", socket_path.display()))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|err| format!("IPC soketi non-blocking yapilamadi: {err}"))?;
+    let _socket_guard = SocketGuard(socket_path.clone());
 
     let lock_ms = lock_secs.saturating_mul(1000).min(u64::from(u32::MAX)) as u32;
     let dpms_ms = dpms_secs.saturating_mul(1000).min(u64::from(u32::MAX)) as u32;
@@ -100,8 +160,10 @@ pub fn run_daemon(config: LatchConfig, options: DaemonOptions) -> Result<(), Str
         config_path: options.config_path,
         dev_timeout: options.dev_timeout,
         no_dpms: options.no_dpms,
+        paused: false,
         monitors_off: false,
         lock_child: None,
+        should_exit: false,
     };
 
     event_queue
@@ -123,17 +185,22 @@ pub fn run_daemon(config: LatchConfig, options: DaemonOptions) -> Result<(), Str
         };
 
     eprintln!(
-        "[latch-daemon] Aktif -> kilit: {lock_secs} sn, DPMS: {dpms_secs} sn, uyku kilidi: {}",
-        if sleep_rx.is_some() { "acik" } else { "kapali" }
+        "[latch-daemon] Aktif -> kilit: {lock_secs} sn, DPMS: {dpms_secs} sn, uyku kilidi: {}, ipc: {}",
+        if sleep_rx.is_some() { "acik" } else { "kapali" },
+        socket_path.display()
     );
 
     let _ = event_queue.flush();
 
-    loop {
+    while !app.should_exit {
         event_queue
             .dispatch_pending(&mut app)
             .map_err(|err| format!("Wayland olay dongusu hatasi: {err}"))?;
 
+        app.handle_ipc_clients(&listener);
+        if app.should_exit {
+            break;
+        }
         app.reap_lock_child();
 
         if let Some(rx) = &sleep_rx {
@@ -142,7 +209,6 @@ pub fn run_daemon(config: LatchConfig, options: DaemonOptions) -> Result<(), Str
                     Ok(SleepEvent::BeforeSleep(ack)) => {
                         eprintln!("[latch-daemon] Sistem uykuya geciyor -> kilit baslatiliyor.");
                         app.ensure_locked();
-                        // ext-session-lock-v1 el sikismasinin tamamlanmasi icin kisa bekleme
                         thread::sleep(Duration::from_millis(400));
                         let _ = ack.send(());
                     }
@@ -159,19 +225,27 @@ pub fn run_daemon(config: LatchConfig, options: DaemonOptions) -> Result<(), Str
         let _ = event_queue.flush();
 
         if let Some(guard) = event_queue.prepare_read() {
-            let fd = guard.connection_fd().as_raw_fd();
-            let mut pfd = libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let ready = unsafe { libc::poll(&mut pfd, 1, 100) };
+            let wl_fd = guard.connection_fd().as_raw_fd();
+            let sock_fd = listener.as_raw_fd();
+            let mut pfds = [
+                libc::pollfd {
+                    fd: wl_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: sock_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let ready = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 100) };
             if ready > 0 {
-                if (pfd.revents & (libc::POLLERR | libc::POLLHUP)) != 0 {
+                if (pfds[0].revents & (libc::POLLERR | libc::POLLHUP)) != 0 {
                     drop(guard);
                     break;
                 }
-                if (pfd.revents & libc::POLLIN) != 0 {
+                if (pfds[0].revents & libc::POLLIN) != 0 {
                     match guard.read() {
                         Ok(_) => {}
                         Err(WaylandError::Io(ref io_err))
@@ -183,6 +257,9 @@ pub fn run_daemon(config: LatchConfig, options: DaemonOptions) -> Result<(), Str
                     }
                 } else {
                     drop(guard);
+                }
+                if (pfds[1].revents & libc::POLLIN) != 0 {
+                    app.handle_ipc_clients(&listener);
                 }
             } else {
                 drop(guard);
@@ -199,6 +276,60 @@ pub fn run_daemon(config: LatchConfig, options: DaemonOptions) -> Result<(), Str
 }
 
 impl DaemonApp {
+    fn handle_ipc_clients(&mut self, listener: &UnixListener) {
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let timeout = Some(Duration::from_millis(250));
+                    let _ = stream.set_read_timeout(timeout);
+                    let _ = stream.set_write_timeout(timeout);
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_ok() {
+                        let reply = match line.trim() {
+                            "pause" => {
+                                self.paused = true;
+                                eprintln!("[latch-daemon] Otomatik kilit duraklatildi.");
+                                "paused"
+                            }
+                            "resume" => {
+                                self.paused = false;
+                                eprintln!("[latch-daemon] Otomatik kilit yeniden etkin.");
+                                "active"
+                            }
+                            "toggle" => {
+                                self.paused = !self.paused;
+                                eprintln!(
+                                    "[latch-daemon] Durum degisti -> {}",
+                                    if self.paused { "duraklatildi" } else { "aktif" }
+                                );
+                                if self.paused { "paused" } else { "active" }
+                            }
+                            "status" => {
+                                if self.paused {
+                                    "paused"
+                                } else {
+                                    "active"
+                                }
+                            }
+                            "quit" => {
+                                self.should_exit = true;
+                                eprintln!("[latch-daemon] Kapatma komutu alindi.");
+                                "bye"
+                            }
+                            _ => "error",
+                        };
+                        let mut stream = reader.into_inner();
+                        let _ = writeln!(stream, "{reply}");
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+    }
+
     fn attach_seat(&mut self, qh: &QueueHandle<Self>, seat: &wl_seat::WlSeat) {
         let seat_id = seat.id().protocol_id();
         if self.seat_entries.iter().any(|e| e.seat_id == seat_id) {
@@ -393,12 +524,20 @@ impl Dispatch<ExtIdleNotificationV1, IdleKind> for DaemonApp {
     ) {
         match (kind, event) {
             (IdleKind::Lock, ext_idle_notification_v1::Event::Idled) => {
-                eprintln!("[latch-daemon] Bosta kalma suresi doldu -> kilit baslatiliyor.");
-                state.ensure_locked();
+                if state.paused {
+                    eprintln!("[latch-daemon] Duraklatildi -> otomatik kilit atlandi.");
+                } else {
+                    eprintln!("[latch-daemon] Bosta kalma suresi doldu -> kilit baslatiliyor.");
+                    state.ensure_locked();
+                }
             }
             (IdleKind::DpmsOff, ext_idle_notification_v1::Event::Idled) => {
-                eprintln!("[latch-daemon] Ekran kapatma suresi doldu -> DPMS off.");
-                state.set_monitors_power(false);
+                if state.paused {
+                    eprintln!("[latch-daemon] Duraklatildi -> DPMS off atlandi.");
+                } else {
+                    eprintln!("[latch-daemon] Ekran kapatma suresi doldu -> DPMS off.");
+                    state.set_monitors_power(false);
+                }
             }
             (_, ext_idle_notification_v1::Event::Resumed) => {
                 if state.monitors_off {
