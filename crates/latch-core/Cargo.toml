@@ -1,0 +1,11 @@
+[package]
+name = "latch-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde.workspace = true
+toml.workspace = true
+libc.workspace = true
+zeroize.workspace = true

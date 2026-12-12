@@ -1,0 +1,17 @@
+[package]
+name = "latch"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[dependencies]
+latch-core = { path = "../latch-core" }
+clap.workspace = true
+toml.workspace = true
+libc.workspace = true
+zeroize.workspace = true
+smithay-client-toolkit.workspace = true
+tiny-skia.workspace = true
+image.workspace = true
+ab_glyph.workspace = true
+zbus.workspace = true

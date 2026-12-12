@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = ["crates/latch-core", "crates/latch"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["Undetox57"]
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+zeroize = "1"
+smithay-client-toolkit = "=0.19.2"
+tiny-skia = "0.12"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+ab_glyph = "0.2"
+zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
