@@ -85,6 +85,12 @@ impl RenderAssets {
         self.font.as_ref()
     }
 
+    pub(crate) fn reload_wallpaper(&mut self, path: Option<&Path>) {
+        self.wallpaper = path
+            .and_then(|p| image::open(p).ok())
+            .map(|img| img.to_rgba8());
+    }
+
     pub fn build_backdrop(&self, width: u32, height: u32, theme: &ThemeConfig) -> Option<Pixmap> {
         if width == 0 || height == 0 {
             return None;

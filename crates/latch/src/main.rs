@@ -212,14 +212,10 @@ fn main() -> ExitCode {
                     println!("Degisiklik kaydedilmedi.");
                     ExitCode::SUCCESS
                 }
-                Ok(EditorOutcome::Saved(new_cfg)) => {
-                    if let Err(errors) = new_cfg.validate() {
-                        eprintln!("Kaydedilemedi; yapilandirma gecersiz:");
-                        for err in errors {
-                            eprintln!("- {err}");
-                        }
-                        return ExitCode::FAILURE;
-                    }
+                Ok(EditorOutcome::Approved {
+                    config: new_cfg,
+                    pam_service,
+                }) => {
                     let serialized = match toml::to_string_pretty(&new_cfg) {
                         Ok(s) => s,
                         Err(err) => {
@@ -234,14 +230,14 @@ fn main() -> ExitCode {
                         eprintln!("Dosya yazilamadi ({}): {err}", target_path.display());
                         return ExitCode::FAILURE;
                     }
-                    println!("Yapilandirma kaydedildi -> {}", target_path.display());
-                    println!("Yeni ayarlarin etkinlesmesi icin zorunlu on-test baslatiliyor...");
-
-                    let pretest_code = run_interactive_pretest(&new_cfg);
-                    if pretest_code == ExitCode::SUCCESS {
-                        restart_running_daemon(config.as_deref());
+                    let state_path = default_state_path();
+                    if let Err(err) = record_pretest_pass(&new_cfg, &pam_service, &state_path) {
+                        eprintln!("Onay kaydi yazilamadi: {err}");
+                        return ExitCode::FAILURE;
                     }
-                    pretest_code
+                    println!("Yapilandirma kaydedildi ve onaylandi -> {}", target_path.display());
+                    restart_running_daemon(config.as_deref());
+                    ExitCode::SUCCESS
                 }
                 Err(err) => {
                     eprintln!("Latch editor hatasi: {err}");
@@ -337,7 +333,7 @@ fn main() -> ExitCode {
             let (text, tooltip, class) = match send_daemon_command("status").as_deref() {
                 Ok("active") => (
                     "● Latch",
-                    "Otomatik kilit aktif (sol tık: kafein, sağ tık: kilitle)",
+                    "Otomatik kilit aktif (sol: kafein, orta: editör, sağ: kilitle)",
                     "active",
                 ),
                 Ok("paused") => (
