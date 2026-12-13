@@ -8,11 +8,12 @@ use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
 use smithay_client_toolkit::reexports::client::protocol::{
-    wl_keyboard, wl_output, wl_seat, wl_shm, wl_surface,
+    wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface,
 };
 use smithay_client_toolkit::reexports::client::{Connection, QueueHandle};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers};
+use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::session_lock::{
     SessionLock, SessionLockHandler, SessionLockState, SessionLockSurface,
@@ -21,8 +22,8 @@ use smithay_client_toolkit::session_lock::{
 use smithay_client_toolkit::shm::slot::SlotPool;
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{
-    delegate_compositor, delegate_keyboard, delegate_output, delegate_registry, delegate_seat,
-    delegate_session_lock, delegate_shm, registry_handlers,
+    delegate_compositor, delegate_keyboard, delegate_output, delegate_pointer, delegate_registry,
+    delegate_seat, delegate_session_lock, delegate_shm, registry_handlers,
 };
 use std::os::fd::AsRawFd;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -30,6 +31,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tiny_skia::Pixmap;
 use zeroize::Zeroize;
+
+const MAX_FAILED_ATTEMPTS: u32 = 5;
+const LOCKOUT_SECS: u64 = 15;
 
 struct SurfaceEntry {
     surface: SessionLockSurface,
@@ -49,6 +53,8 @@ struct LatchApp {
     pool: SlotPool,
     surfaces: Vec<SurfaceEntry>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    pointer: Option<wl_pointer::WlPointer>,
+    pointer_anchor: Option<(f64, f64)>,
     modifiers: Modifiers,
 
     config: LatchConfig,
@@ -57,8 +63,13 @@ struct LatchApp {
     password: String,
     visual_state: VisualState,
     error_until: Option<Instant>,
+    failed_attempts: u32,
+    lockout_until: Option<Instant>,
+    last_lockout_sec: u64,
     auth_rx: Option<Receiver<Result<String, String>>>,
     dev_timeout: Option<(Instant, Duration)>,
+    grace: Option<(Instant, Duration)>,
+    last_grace_tick: Instant,
     last_minute: (i32, i32),
     battery: Option<BatteryInfo>,
     last_battery_check: Instant,
@@ -67,7 +78,11 @@ struct LatchApp {
     exit_error: Option<String>,
 }
 
-pub fn run_lock(config: LatchConfig, dev_timeout_secs: Option<u64>) -> Result<(), String> {
+pub fn run_lock(
+    config: LatchConfig,
+    dev_timeout_secs: Option<u64>,
+    grace_secs: u64,
+) -> Result<(), String> {
     let assets = RenderAssets::load(&config);
     let username = current_username().unwrap_or_else(|_| "kullanici".into());
 
@@ -84,6 +99,7 @@ pub fn run_lock(config: LatchConfig, dev_timeout_secs: Option<u64>) -> Result<()
     let pool = SlotPool::new(1024 * 1024 * 4, &shm)
         .map_err(|err| format!("SHM bellek havuzu olusturulamadi: {err}"))?;
 
+    let now = Instant::now();
     let mut app = LatchApp {
         registry_state: RegistryState::new(&globals),
         compositor_state,
@@ -94,6 +110,8 @@ pub fn run_lock(config: LatchConfig, dev_timeout_secs: Option<u64>) -> Result<()
         pool,
         surfaces: Vec::new(),
         keyboard: None,
+        pointer: None,
+        pointer_anchor: None,
         modifiers: Modifiers::default(),
         config,
         assets,
@@ -101,11 +119,16 @@ pub fn run_lock(config: LatchConfig, dev_timeout_secs: Option<u64>) -> Result<()
         password: String::new(),
         visual_state: VisualState::Idle,
         error_until: None,
+        failed_attempts: 0,
+        lockout_until: None,
+        last_lockout_sec: 0,
         auth_rx: None,
-        dev_timeout: dev_timeout_secs.map(|s| (Instant::now(), Duration::from_secs(s))),
+        dev_timeout: dev_timeout_secs.map(|s| (now, Duration::from_secs(s))),
+        grace: (grace_secs > 0).then(|| (now, Duration::from_secs(grace_secs))),
+        last_grace_tick: now,
         last_minute: current_minute_key(),
         battery: read_battery_info(),
-        last_battery_check: Instant::now(),
+        last_battery_check: now,
         dirty: false,
         should_exit: false,
         exit_error: None,
@@ -201,37 +224,98 @@ impl LatchApp {
         Some((1.0 - elapsed / total_s).clamp(0.0, 1.0))
     }
 
+    fn grace_ratio(&self) -> Option<f32> {
+        let (started, total) = self.grace?;
+        let elapsed = started.elapsed();
+        if elapsed >= total {
+            return None;
+        }
+        let total_s = total.as_secs_f32().max(0.001);
+        Some((1.0 - elapsed.as_secs_f32() / total_s).clamp(0.0, 1.0))
+    }
+
+    fn grace_remaining_secs(&self) -> Option<u64> {
+        let (started, total) = self.grace?;
+        let rem = total.checked_sub(started.elapsed())?;
+        if rem.is_zero() {
+            return None;
+        }
+        Some(rem.as_secs() + u64::from(rem.subsec_nanos() > 0))
+    }
+
+    fn can_grace_unlock(&self, min_settle_ms: u64) -> bool {
+        let Some((started, total)) = self.grace else {
+            return false;
+        };
+        let elapsed = started.elapsed();
+        elapsed >= Duration::from_millis(min_settle_ms) && elapsed < total
+    }
+
+    fn record_auth_failure(&mut self) {
+        self.password.zeroize();
+        self.failed_attempts = self.failed_attempts.saturating_add(1);
+        self.visual_state = VisualState::Error;
+
+        if self.failed_attempts >= MAX_FAILED_ATTEMPTS {
+            self.error_until = None;
+            self.lockout_until = Some(Instant::now() + Duration::from_secs(LOCKOUT_SECS));
+            self.last_lockout_sec = LOCKOUT_SECS;
+        } else {
+            self.error_until = Some(Instant::now() + Duration::from_secs(2));
+        }
+        self.dirty = true;
+    }
+
     fn tick(&mut self, conn: &Connection) {
         if let Some(rx) = &self.auth_rx {
             match rx.try_recv() {
                 Ok(Ok(_service)) => {
                     self.auth_rx = None;
+                    self.failed_attempts = 0;
+                    self.lockout_until = None;
                     self.unlock_and_exit(conn);
                     return;
                 }
-                Ok(Err(_reason)) => {
+                Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
                     self.auth_rx = None;
-                    self.password.zeroize();
-                    self.visual_state = VisualState::Error;
-                    self.error_until = Some(Instant::now() + Duration::from_secs(2));
-                    self.dirty = true;
+                    self.record_auth_failure();
                 }
                 Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => {
-                    self.auth_rx = None;
-                    self.visual_state = VisualState::Error;
-                    self.error_until = Some(Instant::now() + Duration::from_secs(2));
-                    self.dirty = true;
-                }
             }
         }
 
-        if let Some(until) = self.error_until
+        if let Some(until) = self.lockout_until {
+            let now = Instant::now();
+            if now >= until {
+                self.lockout_until = None;
+                self.failed_attempts = 0;
+                self.last_lockout_sec = 0;
+                self.visual_state = VisualState::Idle;
+                self.dirty = true;
+            } else {
+                let rem = until.saturating_duration_since(now);
+                let sec = rem.as_secs() + u64::from(rem.subsec_nanos() > 0);
+                if sec != self.last_lockout_sec {
+                    self.last_lockout_sec = sec;
+                    self.dirty = true;
+                }
+            }
+        } else if let Some(until) = self.error_until
             && Instant::now() >= until
         {
             self.error_until = None;
             if self.visual_state == VisualState::Error {
                 self.visual_state = VisualState::Idle;
+                self.dirty = true;
+            }
+        }
+
+        if let Some((started, total)) = self.grace {
+            if started.elapsed() >= total {
+                self.grace = None;
+                self.dirty = true;
+            } else if self.last_grace_tick.elapsed() >= Duration::from_millis(120) {
+                self.last_grace_tick = Instant::now();
                 self.dirty = true;
             }
         }
@@ -262,7 +346,7 @@ impl LatchApp {
     }
 
     fn submit_password(&mut self) {
-        if self.auth_rx.is_some() || self.password.is_empty() {
+        if self.auth_rx.is_some() || self.lockout_until.is_some() || self.password.is_empty() {
             return;
         }
         let mut candidate = std::mem::take(&mut self.password);
@@ -281,9 +365,29 @@ impl LatchApp {
         });
     }
 
+    fn build_status_override(&self) -> Option<String> {
+        if let Some(until) = self.lockout_until {
+            let rem = until.saturating_duration_since(Instant::now());
+            let sec = (rem.as_secs() + u64::from(rem.subsec_nanos() > 0)).max(1);
+            return Some(format!("Çok fazla deneme • {sec} sn"));
+        }
+        if self.visual_state == VisualState::Error && self.failed_attempts > 0 {
+            return Some(format!(
+                "Parola hatalı ({}/{MAX_FAILED_ATTEMPTS})",
+                self.failed_attempts
+            ));
+        }
+        if let Some(rem) = self.grace_remaining_secs() {
+            return Some(format!("Şifresiz açmak için dokun ({rem} sn)"));
+        }
+        None
+    }
+
     fn redraw_all(&mut self) {
         let dot_count = self.password.chars().count();
         let ratio = self.dev_timeout_ratio();
+        let grace_ratio = self.grace_ratio();
+        let status_override = self.build_status_override();
 
         for entry in &mut self.surfaces {
             if !entry.configured || entry.width == 0 || entry.height == 0 {
@@ -313,6 +417,8 @@ impl LatchApp {
                 caps_lock: self.modifiers.caps_lock,
                 battery: self.battery,
                 dev_timeout_ratio: ratio,
+                grace_ratio,
+                status_override: status_override.as_deref(),
             };
 
             let Some(pixmap) = render_lock_frame(&self.assets, &view) else {
@@ -456,6 +562,12 @@ impl SeatHandler for LatchApp {
         {
             self.keyboard = Some(kb);
         }
+        if capability == Capability::Pointer
+            && self.pointer.is_none()
+            && let Ok(ptr) = self.seat_state.get_pointer(qh, &seat)
+        {
+            self.pointer = Some(ptr);
+        }
     }
 
     fn remove_capability(
@@ -470,9 +582,57 @@ impl SeatHandler for LatchApp {
         {
             kb.release();
         }
+        if capability == Capability::Pointer
+            && let Some(ptr) = self.pointer.take()
+        {
+            ptr.release();
+        }
     }
 
     fn remove_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _seat: wl_seat::WlSeat) {
+    }
+}
+
+impl PointerHandler for LatchApp {
+    fn pointer_frame(
+        &mut self,
+        conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _pointer: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
+        if self.grace.is_none() {
+            return;
+        }
+        for event in events {
+            match event.kind {
+                PointerEventKind::Enter { .. } => {
+                    self.pointer_anchor = Some(event.position);
+                }
+                PointerEventKind::Motion { .. } => {
+                    if !self.can_grace_unlock(350) {
+                        self.pointer_anchor = Some(event.position);
+                        continue;
+                    }
+                    if let Some((ax, ay)) = self.pointer_anchor {
+                        let dist = (event.position.0 - ax).hypot(event.position.1 - ay);
+                        if dist >= 14.0 {
+                            self.unlock_and_exit(conn);
+                            return;
+                        }
+                    } else {
+                        self.pointer_anchor = Some(event.position);
+                    }
+                }
+                PointerEventKind::Press { .. } => {
+                    if self.can_grace_unlock(250) {
+                        self.unlock_and_exit(conn);
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -501,13 +661,18 @@ impl KeyboardHandler for LatchApp {
 
     fn press_key(
         &mut self,
-        _conn: &Connection,
+        conn: &Connection,
         _qh: &QueueHandle<Self>,
         _keyboard: &wl_keyboard::WlKeyboard,
         _serial: u32,
         event: KeyEvent,
     ) {
-        if self.auth_rx.is_some() {
+        if self.can_grace_unlock(250) {
+            self.unlock_and_exit(conn);
+            return;
+        }
+
+        if self.auth_rx.is_some() || self.lockout_until.is_some() {
             return;
         }
 
@@ -629,5 +794,6 @@ delegate_output!(LatchApp);
 delegate_shm!(LatchApp);
 delegate_seat!(LatchApp);
 delegate_keyboard!(LatchApp);
+delegate_pointer!(LatchApp);
 delegate_session_lock!(LatchApp);
 delegate_registry!(LatchApp);

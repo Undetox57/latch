@@ -133,6 +133,7 @@ const PRESETS: &[PalettePreset] = &[
 enum PreviewMode {
     Idle,
     Typing,
+    Grace,
     Verifying,
     Error,
     CapsLock,
@@ -140,9 +141,10 @@ enum PreviewMode {
 
 impl PreviewMode {
     fn step(self, delta: isize) -> Self {
-        const ALL: [PreviewMode; 5] = [
+        const ALL: [PreviewMode; 6] = [
             PreviewMode::Idle,
             PreviewMode::Typing,
+            PreviewMode::Grace,
             PreviewMode::Verifying,
             PreviewMode::Error,
             PreviewMode::CapsLock,
@@ -156,19 +158,33 @@ impl PreviewMode {
         match self {
             Self::Idle => "Normal",
             Self::Typing => "Parola",
+            Self::Grace => "Esnek Süre",
             Self::Verifying => "Doğrulama",
             Self::Error => "Hatalı",
             Self::CapsLock => "Caps Lock",
         }
     }
 
-    fn params(self) -> (VisualState, usize, bool) {
+    fn params(self) -> (VisualState, usize, bool, Option<&'static str>, Option<f32>) {
         match self {
-            Self::Idle => (VisualState::Idle, 0, false),
-            Self::Typing => (VisualState::Idle, 8, false),
-            Self::Verifying => (VisualState::Verifying, 8, false),
-            Self::Error => (VisualState::Error, 8, false),
-            Self::CapsLock => (VisualState::Idle, 6, true),
+            Self::Idle => (VisualState::Idle, 0, false, None, None),
+            Self::Typing => (VisualState::Idle, 8, false, None, None),
+            Self::Grace => (
+                VisualState::Idle,
+                0,
+                false,
+                Some("Şifresiz açmak için dokun (4 sn)"),
+                Some(0.75),
+            ),
+            Self::Verifying => (VisualState::Verifying, 8, false, None, None),
+            Self::Error => (
+                VisualState::Error,
+                8,
+                false,
+                Some("Parola hatalı (2/5)"),
+                None,
+            ),
+            Self::CapsLock => (VisualState::Idle, 6, true, None, None),
         }
     }
 }
@@ -191,7 +207,7 @@ impl PretestModal {
     }
 }
 
-const ITEM_COUNT: usize = 10;
+const ITEM_COUNT: usize = 11;
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 
@@ -259,7 +275,7 @@ pub fn run_editor(initial_config: LatchConfig) -> Result<EditorOutcome, String> 
     let window = xdg_shell.create_window(wl_surface, WindowDecorations::RequestServer, &qh);
     window.set_title("Latch Editör");
     window.set_app_id("latch-editor");
-    window.set_min_size(Some((820, 540)));
+    window.set_min_size(Some((820, 560)));
     window.commit();
 
     let mut app = EditorApp {
@@ -274,7 +290,7 @@ pub fn run_editor(initial_config: LatchConfig) -> Result<EditorOutcome, String> 
         pointer: None,
         modifiers: Modifiers::default(),
         width: 1020,
-        height: 640,
+        height: 660,
         configured: false,
         config: initial_config,
         assets,
@@ -531,9 +547,14 @@ impl EditorApp {
                 self.config.timeouts.dpms_off_seconds = next;
             }
             8 => {
-                self.config.timeouts.lock_before_sleep = !self.config.timeouts.lock_before_sleep;
+                let cur = self.config.timeouts.grace_seconds as i64;
+                let next = (cur + delta as i64 * 5).clamp(0, 30) as u64;
+                self.config.timeouts.grace_seconds = next;
             }
             9 => {
+                self.config.timeouts.lock_before_sleep = !self.config.timeouts.lock_before_sleep;
+            }
+            10 => {
                 self.preview_mode = self.preview_mode.step(delta);
             }
             _ => {}
@@ -592,6 +613,14 @@ impl EditorApp {
                 format!("{} sn", self.config.timeouts.dpms_off_seconds),
             ),
             8 => (
+                "Esnek Süre",
+                if self.config.timeouts.grace_seconds == 0 {
+                    "Kapalı".into()
+                } else {
+                    format!("{} sn", self.config.timeouts.grace_seconds)
+                },
+            ),
+            9 => (
                 "Uyku Kilidi",
                 if self.config.timeouts.lock_before_sleep {
                     "Açık".into()
@@ -599,7 +628,7 @@ impl EditorApp {
                     "Kapalı".into()
                 },
             ),
-            9 => ("Önizleme", self.preview_mode.label().to_owned()),
+            10 => ("Önizleme", self.preview_mode.label().to_owned()),
             _ => ("", String::new()),
         }
     }
@@ -744,12 +773,12 @@ impl EditorApp {
             }
         }
 
-        let list_top = sb_y + 64.0;
+        let list_top = sb_y + 62.0;
         let footer_h = 84.0;
-        let avail_h = (sb_h - 64.0 - footer_h).max(200.0);
-        let row_gap = 5.0;
+        let avail_h = (sb_h - 62.0 - footer_h).max(200.0);
+        let row_gap = 4.5;
         let row_h =
-            ((avail_h - row_gap * (ITEM_COUNT as f32 - 1.0)) / ITEM_COUNT as f32).clamp(24.0, 38.0);
+            ((avail_h - row_gap * (ITEM_COUNT as f32 - 1.0)) / ITEM_COUNT as f32).clamp(22.0, 36.0);
 
         for i in 0..ITEM_COUNT {
             let ry = list_top + i as f32 * (row_h + row_gap);
@@ -813,7 +842,6 @@ impl EditorApp {
             }
         }
 
-        // Alt dugmeler: Kaydet & Test / Sifirla / Iptal
         let btn_y = sb_y + sb_h - 68.0;
         let btn_h = 34.0;
         let btn_gap = 8.0;
@@ -887,7 +915,6 @@ impl EditorApp {
             );
         }
 
-        // Sag canli onizleme alani
         let needs_backdrop = self.backdrop_dirty
             || self
                 .preview_backdrop
@@ -901,7 +928,8 @@ impl EditorApp {
         }
 
         if let Some(backdrop) = self.preview_backdrop.as_ref() {
-            let (state, dot_count, caps_lock) = self.preview_mode.params();
+            let (state, dot_count, caps_lock, status_override, grace_ratio) =
+                self.preview_mode.params();
             let view = FrameView {
                 backdrop,
                 theme: &self.config.theme,
@@ -911,6 +939,8 @@ impl EditorApp {
                 caps_lock,
                 battery: self.battery,
                 dev_timeout_ratio: None,
+                grace_ratio,
+                status_override,
             };
             if let Some(preview) = render_lock_frame(&self.assets, &view) {
                 pixmap.draw_pixmap(
@@ -934,7 +964,6 @@ impl EditorApp {
             stroke_path(&mut pixmap, &frame_border, border, 1.5);
         }
 
-        // Pencere ici grafiksel PAM On-Test modali
         if self.modal.is_some() {
             self.draw_pretest_modal(&mut pixmap);
         }
@@ -1044,7 +1073,6 @@ impl EditorApp {
             );
         }
 
-        // Parola giris kapsulu
         let pill_w = mw - 56.0;
         let pill_h = 46.0;
         let pill_x = mx + 28.0;
@@ -1104,7 +1132,6 @@ impl EditorApp {
             );
         }
 
-        // Modal dugmeleri
         let bw = (mw - 56.0 - 12.0) * 0.5;
         let bh = 36.0;
         let by = my + mh - 54.0;

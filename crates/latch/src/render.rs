@@ -33,6 +33,8 @@ pub struct FrameView<'a> {
     pub caps_lock: bool,
     pub battery: Option<BatteryInfo>,
     pub dev_timeout_ratio: Option<f32>,
+    pub grace_ratio: Option<f32>,
+    pub status_override: Option<&'a str>,
 }
 
 const FONT_FALLBACKS: &[&str] = &[
@@ -252,16 +254,31 @@ pub fn render_lock_frame(assets: &RenderAssets, view: &FrameView<'_>) -> Option<
     );
 
     if let Some(font) = &assets.font {
-        let (label, label_rgb) = match view.state {
-            VisualState::Idle => (view.username, text_secondary_rgb),
-            VisualState::Verifying => ("Doğrulanıyor...", accent_rgb),
-            VisualState::Error => ("Parola hatalı", danger_rgb),
+        let (label, label_rgb) = match (view.status_override, view.state) {
+            (Some(custom), VisualState::Error) => (custom, danger_rgb),
+            (Some(custom), VisualState::Verifying) => (custom, accent_rgb),
+            (Some(custom), VisualState::Idle) => (
+                custom,
+                if view.grace_ratio.is_some() {
+                    accent_rgb
+                } else {
+                    text_secondary_rgb
+                },
+            ),
+            (None, VisualState::Idle) => (view.username, text_secondary_rgb),
+            (None, VisualState::Verifying) => ("Doğrulanıyor...", accent_rgb),
+            (None, VisualState::Error) => ("Parola hatalı", danger_rgb),
+        };
+        let label_size = if label.chars().count() > 26 {
+            13.0
+        } else {
+            15.0
         };
         draw_centered_text(
             &mut pixmap,
             font,
             label,
-            15.0,
+            label_size,
             card_x + card_w * 0.5,
             card_y + 78.0,
             label_rgb,
@@ -279,7 +296,7 @@ pub fn render_lock_frame(assets: &RenderAssets, view: &FrameView<'_>) -> Option<
         let pill_border = match view.state {
             VisualState::Error => danger,
             VisualState::Verifying => text_secondary,
-            VisualState::Idle if view.dot_count > 0 => accent,
+            VisualState::Idle if view.dot_count > 0 || view.grace_ratio.is_some() => accent,
             VisualState::Idle => border,
         };
         stroke_path(&mut pixmap, &pill_path, pill_border, 1.5);
@@ -323,11 +340,12 @@ pub fn render_lock_frame(assets: &RenderAssets, view: &FrameView<'_>) -> Option<
         fill_path(&mut pixmap, &track, border);
     }
 
-    let fill_ratio = match (view.state, view.dev_timeout_ratio) {
-        (VisualState::Error, _) => 1.0,
-        (VisualState::Verifying, _) => 0.55,
-        (VisualState::Idle, Some(r)) => r.clamp(0.0, 1.0),
-        (VisualState::Idle, None) => {
+    let fill_ratio = match (view.state, view.dev_timeout_ratio, view.grace_ratio) {
+        (VisualState::Error, _, _) => 1.0,
+        (VisualState::Verifying, _, _) => 0.55,
+        (VisualState::Idle, Some(r), _) => r.clamp(0.0, 1.0),
+        (VisualState::Idle, None, Some(g)) => g.clamp(0.0, 1.0),
+        (VisualState::Idle, None, None) => {
             if view.dot_count > 0 {
                 (view.dot_count as f32 / 12.0).clamp(0.15, 1.0)
             } else {

@@ -26,6 +26,7 @@ pub struct GeneralConfig {
 pub struct TimeoutConfig {
     pub lock_seconds: u64,
     pub dpms_off_seconds: u64,
+    pub grace_seconds: u64,
     pub lock_before_sleep: bool,
 }
 
@@ -61,6 +62,7 @@ impl Default for TimeoutConfig {
         Self {
             lock_seconds: 300,
             dpms_off_seconds: 420,
+            grace_seconds: 5,
             lock_before_sleep: true,
         }
     }
@@ -138,6 +140,9 @@ impl LatchConfig {
         if self.timeouts.dpms_off_seconds <= self.timeouts.lock_seconds {
             errors.push("timeouts.dpms_off_seconds, lock_seconds degerinden buyuk olmali".into());
         }
+        if self.timeouts.grace_seconds > 60 {
+            errors.push("timeouts.grace_seconds en fazla 60 olabilir".into());
+        }
         for (name, hex) in [
             ("background", &self.theme.background),
             ("surface", &self.theme.surface),
@@ -176,6 +181,15 @@ mod tests {
     #[test]
     fn default_config_is_valid() {
         assert!(LatchConfig::default().validate().is_ok());
+    }
+
+    #[test]
+    fn grace_seconds_limit_validated() {
+        let mut cfg = LatchConfig::default();
+        cfg.timeouts.grace_seconds = 61;
+        assert!(cfg.validate().is_err());
+        cfg.timeouts.grace_seconds = 10;
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]

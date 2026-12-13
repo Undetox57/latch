@@ -64,6 +64,7 @@ struct DaemonApp {
 
     lock_ms: u32,
     dpms_ms: u32,
+    grace_seconds: u64,
     config_path: Option<PathBuf>,
     dev_timeout: Option<u64>,
     no_dpms: bool,
@@ -161,6 +162,7 @@ pub fn run_daemon(config: LatchConfig, options: DaemonOptions) -> Result<(), Str
         seat_entries: Vec::new(),
         lock_ms,
         dpms_ms,
+        grace_seconds: config.timeouts.grace_seconds,
         config_path: options.config_path,
         dev_timeout: options.dev_timeout,
         no_dpms: options.no_dpms,
@@ -189,7 +191,8 @@ pub fn run_daemon(config: LatchConfig, options: DaemonOptions) -> Result<(), Str
         };
 
     eprintln!(
-        "[latch-daemon] Aktif -> kilit: {lock_secs} sn, DPMS: {dpms_secs} sn, uyku kilidi: {}, ipc: {}",
+        "[latch-daemon] Aktif -> kilit: {lock_secs} sn, DPMS: {dpms_secs} sn, esnek sure: {} sn, uyku kilidi: {}, ipc: {}",
+        app.grace_seconds,
         if sleep_rx.is_some() { "acik" } else { "kapali" },
         socket_path.display()
     );
@@ -212,7 +215,7 @@ pub fn run_daemon(config: LatchConfig, options: DaemonOptions) -> Result<(), Str
                 match rx.try_recv() {
                     Ok(SleepEvent::BeforeSleep(ack)) => {
                         eprintln!("[latch-daemon] Sistem uykuya geciyor -> kilit baslatiliyor.");
-                        app.ensure_locked();
+                        app.ensure_locked(false);
                         thread::sleep(Duration::from_millis(400));
                         let _ = ack.send(());
                     }
@@ -365,7 +368,7 @@ impl DaemonApp {
         }
     }
 
-    fn ensure_locked(&mut self) {
+    fn ensure_locked(&mut self, allow_grace: bool) {
         self.reap_lock_child();
         if self.lock_child.is_some() {
             return;
@@ -386,6 +389,9 @@ impl DaemonApp {
         }
         if let Some(timeout) = self.dev_timeout {
             cmd.arg("--dev-timeout").arg(timeout.to_string());
+        }
+        if allow_grace && self.grace_seconds > 0 {
+            cmd.arg("--grace").arg(self.grace_seconds.to_string());
         }
 
         match cmd.spawn() {
@@ -453,7 +459,7 @@ fn run_sleep_watcher(tx: Sender<SleepEvent>) -> zbus::Result<()> {
                 break;
             }
             let _ = ack_rx.recv_timeout(Duration::from_secs(2));
-            inhibitor = None;
+            drop(inhibitor.take());
         } else {
             inhibitor = acquire_sleep_inhibitor(&proxy);
             if tx.send(SleepEvent::AfterResume).is_err() {
@@ -462,6 +468,7 @@ fn run_sleep_watcher(tx: Sender<SleepEvent>) -> zbus::Result<()> {
         }
     }
 
+    drop(inhibitor);
     Ok(())
 }
 
@@ -535,7 +542,7 @@ impl Dispatch<ExtIdleNotificationV1, IdleKind> for DaemonApp {
                     eprintln!("[latch-daemon] Duraklatildi -> otomatik kilit atlandi.");
                 } else {
                     eprintln!("[latch-daemon] Bosta kalma suresi doldu -> kilit baslatiliyor.");
-                    state.ensure_locked();
+                    state.ensure_locked(true);
                 }
             }
             (IdleKind::DpmsOff, ext_idle_notification_v1::Event::Idled) => {

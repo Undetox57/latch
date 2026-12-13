@@ -60,6 +60,9 @@ enum Commands {
         /// Gelistirme guvenlik sayaci: belirtilen saniye sonunda kilidi otomatik acar
         #[arg(long)]
         dev_timeout: Option<u64>,
+        /// Kilitlendikten sonraki ilk N saniyede hareket/tusla sifresiz acilma suresi
+        #[arg(long, default_value_t = 0)]
+        grace: u64,
     },
     /// Bosta kalma (ext-idle-notify-v1), DPMS ve uyku oncesi kilit servisini baslatir
     Daemon {
@@ -251,6 +254,7 @@ fn main() -> ExitCode {
         Commands::Lock {
             config,
             dev_timeout,
+            grace,
         } => {
             let (cfg, _) = match load_config(config.as_deref()) {
                 Ok(res) => res,
@@ -274,7 +278,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
 
-            match lock::run_lock(cfg, dev_timeout) {
+            match lock::run_lock(cfg, dev_timeout, grace) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
                     eprintln!("Latch kilit hatasi: {err}");
