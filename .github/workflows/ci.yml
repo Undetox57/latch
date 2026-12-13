@@ -22,9 +22,10 @@ jobs:
         with:
           components: clippy, rustfmt
 
-      - name: Format, clippy, test ve release derlemesi
+      - name: Format, clippy, T2 diyet kontrolu, test ve release derlemesi
         run: |
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets
+          cargo check -p latch-lock --no-default-features
           cargo test --workspace
-          cargo build --release -p latch
+          cargo build --release --workspace

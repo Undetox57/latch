@@ -620,29 +620,72 @@ dependencies = [
 ]
 
 [[package]]
-name = "latch"
-version = "0.1.0"
-dependencies = [
- "ab_glyph",
- "clap",
- "image",
- "latch-core",
- "libc",
- "smithay-client-toolkit",
- "tiny-skia",
- "toml",
- "zbus",
- "zeroize",
-]
-
-[[package]]
 name = "latch-core"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "libc",
  "serde",
  "toml",
  "zeroize",
+]
+
+[[package]]
+name = "latch-editor"
+version = "0.5.0"
+dependencies = [
+ "clap",
+ "latch-core",
+ "latch-platform",
+ "libc",
+ "smithay-client-toolkit",
+ "tiny-skia",
+ "toml",
+ "zeroize",
+]
+
+[[package]]
+name = "latch-lock"
+version = "0.5.0"
+dependencies = [
+ "clap",
+ "latch-core",
+ "latch-platform",
+ "libc",
+ "smithay-client-toolkit",
+ "tiny-skia",
+ "zeroize",
+]
+
+[[package]]
+name = "latch-platform"
+version = "0.5.0"
+dependencies = [
+ "ab_glyph",
+ "image",
+ "latch-core",
+ "libc",
+ "tiny-skia",
+ "zbus",
+]
+
+[[package]]
+name = "latch-watchdog"
+version = "0.5.0"
+dependencies = [
+ "clap",
+ "latch-core",
+]
+
+[[package]]
+name = "latchctl"
+version = "0.5.0"
+dependencies = [
+ "clap",
+ "latch-core",
+ "latch-platform",
+ "libc",
+ "smithay-client-toolkit",
+ "toml",
 ]
 
 [[package]]

@@ -1,9 +1,16 @@
 [workspace]
 resolver = "2"
-members = ["crates/latch-core", "crates/latch"]
+members = [
+    "crates/latch-core",
+    "crates/latch-platform",
+    "crates/latch-lock",
+    "crates/latch-watchdog",
+    "crates/latch-editor",
+    "crates/latchctl",
+]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.5.0"
 edition = "2024"
 authors = ["Undetox57"]
 

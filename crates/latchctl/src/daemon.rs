@@ -1,4 +1,7 @@
-use latch_core::LatchConfig;
+use latch_core::{LatchConfig, resolve_sibling_binary};
+use latch_platform::ipc::daemon_socket_path;
+use latch_platform::niri::set_monitors_power;
+use latch_platform::sleep::{SleepEvent, spawn_sleep_watcher};
 use smithay_client_toolkit::reexports::client::backend::WaylandError;
 use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
 use smithay_client_toolkit::reexports::client::protocol::wl_seat;
@@ -18,10 +21,9 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Child, Command};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::Duration;
-use zbus::zvariant::OwnedFd;
 
 pub struct DaemonOptions {
     pub config_path: Option<PathBuf>,
@@ -36,11 +38,6 @@ pub struct DaemonOptions {
 enum IdleKind {
     Lock,
     DpmsOff,
-}
-
-enum SleepEvent {
-    BeforeSleep(Sender<()>),
-    AfterResume,
 }
 
 struct SeatIdleEntry {
@@ -72,37 +69,6 @@ struct DaemonApp {
     monitors_off: bool,
     lock_child: Option<Child>,
     should_exit: bool,
-}
-
-pub fn daemon_socket_path() -> PathBuf {
-    if let Some(dir) = std::env::var("XDG_RUNTIME_DIR")
-        .ok()
-        .filter(|s| !s.is_empty())
-    {
-        return PathBuf::from(dir).join("latch-daemon.sock");
-    }
-    let uid = unsafe { libc::getuid() };
-    PathBuf::from(format!("/tmp/latch-daemon-{uid}.sock"))
-}
-
-pub fn send_daemon_command(cmd: &str) -> Result<String, String> {
-    let path = daemon_socket_path();
-    let mut stream = UnixStream::connect(&path).map_err(|err| {
-        format!(
-            "latch daemon baglantisi kurulamadi ({}): {err}",
-            path.display()
-        )
-    })?;
-    let timeout = Some(Duration::from_secs(1));
-    let _ = stream.set_read_timeout(timeout);
-    let _ = stream.set_write_timeout(timeout);
-    writeln!(stream, "{cmd}").map_err(|err| format!("Komut gonderilemedi: {err}"))?;
-    let mut reader = BufReader::new(stream);
-    let mut response = String::new();
-    reader
-        .read_line(&mut response)
-        .map_err(|err| format!("Yanit okunamadi: {err}"))?;
-    Ok(response.trim().to_owned())
 }
 
 pub fn run_daemon(config: LatchConfig, options: DaemonOptions) -> Result<(), String> {
@@ -214,14 +180,16 @@ pub fn run_daemon(config: LatchConfig, options: DaemonOptions) -> Result<(), Str
             loop {
                 match rx.try_recv() {
                     Ok(SleepEvent::BeforeSleep(ack)) => {
-                        eprintln!("[latch-daemon] Sistem uykuya geciyor -> kilit baslatiliyor.");
+                        eprintln!(
+                            "[latch-daemon] Sistem uykuya geciyor -> watchdog kilit baslatiliyor."
+                        );
                         app.ensure_locked(false);
                         thread::sleep(Duration::from_millis(400));
                         let _ = ack.send(());
                     }
                     Ok(SleepEvent::AfterResume) => {
                         if app.monitors_off {
-                            app.set_monitors_power(true);
+                            app.update_monitors(true);
                         }
                     }
                     Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
@@ -374,16 +342,8 @@ impl DaemonApp {
             return;
         }
 
-        let exe = match std::env::current_exe() {
-            Ok(path) => path,
-            Err(err) => {
-                eprintln!("[latch-daemon] Calistirilabilir dosya yolu alinamadi: {err}");
-                return;
-            }
-        };
-
-        let mut cmd = Command::new(exe);
-        cmd.arg("lock");
+        let watchdog = resolve_sibling_binary("latch-watchdog");
+        let mut cmd = Command::new(watchdog);
         if let Some(cfg) = &self.config_path {
             cmd.arg("--config").arg(cfg);
         }
@@ -396,92 +356,13 @@ impl DaemonApp {
 
         match cmd.spawn() {
             Ok(child) => self.lock_child = Some(child),
-            Err(err) => eprintln!("[latch-daemon] `latch lock` baslatilamadi: {err}"),
+            Err(err) => eprintln!("[latch-daemon] `latch-watchdog` baslatilamadi: {err}"),
         }
     }
 
-    fn set_monitors_power(&mut self, on: bool) {
+    fn update_monitors(&mut self, on: bool) {
         self.monitors_off = !on;
-        let action = if on {
-            "power-on-monitors"
-        } else {
-            "power-off-monitors"
-        };
-
-        if self.no_dpms {
-            eprintln!("[latch-daemon] (--no-dpms) Niri komutu atlandi: {action}");
-            return;
-        }
-
-        match Command::new("niri")
-            .args(["msg", "action", action])
-            .status()
-        {
-            Ok(status) if status.success() => {}
-            Ok(status) => {
-                eprintln!("[latch-daemon] `niri msg action {action}` cikis kodu: {status}");
-            }
-            Err(err) => {
-                eprintln!("[latch-daemon] `niri msg action {action}` calistirilamadi: {err}");
-            }
-        }
-    }
-}
-
-fn spawn_sleep_watcher(tx: Sender<SleepEvent>) {
-    thread::spawn(move || {
-        if let Err(err) = run_sleep_watcher(tx) {
-            eprintln!("[latch-daemon] Uyku izleyicisi devre disi (logind): {err}");
-        }
-    });
-}
-
-fn run_sleep_watcher(tx: Sender<SleepEvent>) -> zbus::Result<()> {
-    let conn = zbus::blocking::Connection::system()?;
-    let proxy = zbus::blocking::Proxy::new(
-        &conn,
-        "org.freedesktop.login1",
-        "/org/freedesktop/login1",
-        "org.freedesktop.login1.Manager",
-    )?;
-
-    let mut inhibitor = acquire_sleep_inhibitor(&proxy);
-    let signals = proxy.receive_signal("PrepareForSleep")?;
-
-    for signal in signals {
-        let Ok(going_to_sleep) = signal.body().deserialize::<bool>() else {
-            continue;
-        };
-
-        if going_to_sleep {
-            let (ack_tx, ack_rx) = mpsc::channel();
-            if tx.send(SleepEvent::BeforeSleep(ack_tx)).is_err() {
-                break;
-            }
-            let _ = ack_rx.recv_timeout(Duration::from_secs(2));
-            drop(inhibitor.take());
-        } else {
-            inhibitor = acquire_sleep_inhibitor(&proxy);
-            if tx.send(SleepEvent::AfterResume).is_err() {
-                break;
-            }
-        }
-    }
-
-    drop(inhibitor);
-    Ok(())
-}
-
-fn acquire_sleep_inhibitor(proxy: &zbus::blocking::Proxy<'_>) -> Option<OwnedFd> {
-    match proxy.call::<_, _, OwnedFd>(
-        "Inhibit",
-        &("sleep", "Latch", "Uyku oncesi ekran kilidi", "delay"),
-    ) {
-        Ok(fd) => Some(fd),
-        Err(err) => {
-            eprintln!("[latch-daemon] Uyku geciktirme kilidi alinamadi: {err}");
-            None
-        }
+        set_monitors_power(on, self.no_dpms);
     }
 }
 
@@ -541,7 +422,9 @@ impl Dispatch<ExtIdleNotificationV1, IdleKind> for DaemonApp {
                 if state.paused {
                     eprintln!("[latch-daemon] Duraklatildi -> otomatik kilit atlandi.");
                 } else {
-                    eprintln!("[latch-daemon] Bosta kalma suresi doldu -> kilit baslatiliyor.");
+                    eprintln!(
+                        "[latch-daemon] Bosta kalma suresi doldu -> watchdog kilit baslatiliyor."
+                    );
                     state.ensure_locked(true);
                 }
             }
@@ -550,13 +433,13 @@ impl Dispatch<ExtIdleNotificationV1, IdleKind> for DaemonApp {
                     eprintln!("[latch-daemon] Duraklatildi -> DPMS off atlandi.");
                 } else {
                     eprintln!("[latch-daemon] Ekran kapatma suresi doldu -> DPMS off.");
-                    state.set_monitors_power(false);
+                    state.update_monitors(false);
                 }
             }
             (_, ext_idle_notification_v1::Event::Resumed) => {
                 if state.monitors_off {
                     eprintln!("[latch-daemon] Etkinlik algilandi -> DPMS on.");
-                    state.set_monitors_power(true);
+                    state.update_monitors(true);
                 }
             }
             _ => {}

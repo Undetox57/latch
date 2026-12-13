@@ -1,10 +1,10 @@
-use crate::render::{
-    BatteryInfo, FrameView, RenderAssets, VisualState, draw_centered_text, draw_left_text,
-    draw_right_text, fill_path, parse_hex, parse_hex_rgb, read_battery_info, render_lock_frame,
-    rounded_rect, stroke_path,
-};
 use latch_core::LatchConfig;
 use latch_core::auth::{authenticate_current_user, current_username};
+use latch_platform::battery::{BatteryInfo, read_battery_info};
+use latch_platform::render::{
+    FrameView, RenderAssets, VisualState, draw_centered_text, draw_left_text, draw_right_text,
+    fill_path, parse_hex, parse_hex_rgb, render_lock_frame, rounded_rect, stroke_path,
+};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::reexports::client::backend::WaylandError;

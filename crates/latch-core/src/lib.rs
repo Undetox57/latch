@@ -1,16 +1,37 @@
+pub mod audit;
 pub mod auth;
 pub mod pretest;
+pub mod recovery;
 
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub const SCHEMA_VERSION: u32 = 1;
+
+fn default_schema_version() -> u32 {
+    SCHEMA_VERSION
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LatchConfig {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
     pub general: GeneralConfig,
     pub timeouts: TimeoutConfig,
     pub theme: ThemeConfig,
+}
+
+impl Default for LatchConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            general: GeneralConfig::default(),
+            timeouts: TimeoutConfig::default(),
+            theme: ThemeConfig::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,7 +121,39 @@ pub fn default_config_path() -> PathBuf {
     PathBuf::from("latch.toml")
 }
 
+pub fn resolve_sibling_binary(name: &str) -> PathBuf {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from(name)
+}
+
+pub fn default_state_dir() -> PathBuf {
+    if let Some(xdg_state) = std::env::var("XDG_STATE_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+    {
+        return PathBuf::from(xdg_state).join("latch");
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home).join(".local/state/latch");
+    }
+    std::env::temp_dir().join("latch-state")
+}
+
 pub fn load_config(explicit_path: Option<&Path>) -> Result<(LatchConfig, Option<PathBuf>), String> {
+    let (cfg, path, _) = load_config_with_migration(explicit_path)?;
+    Ok((cfg, path))
+}
+
+pub fn load_config_with_migration(
+    explicit_path: Option<&Path>,
+) -> Result<(LatchConfig, Option<PathBuf>, bool), String> {
     let target = match explicit_path {
         Some(path) => Some(path.to_path_buf()),
         None => {
@@ -113,18 +166,56 @@ pub fn load_config(explicit_path: Option<&Path>) -> Result<(LatchConfig, Option<
         Some(path) => {
             let raw = fs::read_to_string(&path)
                 .map_err(|err| format!("Yapilandirma okunamadi ({}): {err}", path.display()))?;
-            let parsed = toml::from_str::<LatchConfig>(&raw)
-                .map_err(|err| format!("TOML ayristirma hatasi ({}): {err}", path.display()))?;
-            Ok((parsed, Some(path)))
+            let (cfg, migrated) = parse_and_migrate_toml(&raw)
+                .map_err(|err| format!("TOML hatasi ({}): {err}", path.display()))?;
+            Ok((cfg, Some(path), migrated))
         }
-        None => Ok((LatchConfig::default(), None)),
+        None => Ok((LatchConfig::default(), None, false)),
     }
+}
+
+pub fn parse_and_migrate_toml(raw: &str) -> Result<(LatchConfig, bool), String> {
+    let mut value: toml::Value =
+        toml::from_str(raw).map_err(|err| format!("ayristirma hatasi: {err}"))?;
+
+    let mut migrated = false;
+    if let Some(table) = value.as_table_mut() {
+        let detected = table
+            .get("schema_version")
+            .and_then(toml::Value::as_integer)
+            .unwrap_or(0);
+
+        if detected > i64::from(SCHEMA_VERSION) {
+            return Err(format!(
+                "yapilandirma sema surumu (v{detected}) bu Latch surumunden (v{SCHEMA_VERSION}) daha yeni"
+            ));
+        }
+
+        if detected < i64::from(SCHEMA_VERSION) {
+            table.insert(
+                "schema_version".into(),
+                toml::Value::Integer(i64::from(SCHEMA_VERSION)),
+            );
+            migrated = true;
+        }
+    }
+
+    let cfg: LatchConfig = value
+        .try_into()
+        .map_err(|err| format!("alan donusumu basarisiz: {err}"))?;
+    Ok((cfg, migrated))
 }
 
 impl LatchConfig {
     pub fn validate(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
 
+        if self.schema_version == 0 || self.schema_version > SCHEMA_VERSION {
+            errors.push(format!(
+                "schema_version desteklenmiyor: {} (beklenen: 1..={SCHEMA_VERSION})",
+                self.schema_version
+            ));
+        }
         if self.general.pam_service.trim().is_empty() {
             errors.push("general.pam_service bos olamaz".into());
         }
@@ -180,7 +271,29 @@ mod tests {
 
     #[test]
     fn default_config_is_valid() {
-        assert!(LatchConfig::default().validate().is_ok());
+        let cfg = LatchConfig::default();
+        assert_eq!(cfg.schema_version, SCHEMA_VERSION);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn legacy_config_migrates_automatically() {
+        let legacy = r#"
+[timeouts]
+lock_seconds = 180
+dpms_off_seconds = 300
+"#;
+        let (cfg, migrated) = parse_and_migrate_toml(legacy).expect("goc basarisiz");
+        assert!(migrated);
+        assert_eq!(cfg.schema_version, SCHEMA_VERSION);
+        assert_eq!(cfg.timeouts.lock_seconds, 180);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn future_schema_version_is_rejected() {
+        let future = "schema_version = 999\n";
+        assert!(parse_and_migrate_toml(future).is_err());
     }
 
     #[test]

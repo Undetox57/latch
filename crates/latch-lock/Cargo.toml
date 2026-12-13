@@ -1,0 +1,19 @@
+[package]
+name = "latch-lock"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[features]
+default = ["wallpaper", "fonts"]
+wallpaper = ["latch-platform/wallpaper"]
+fonts = ["latch-platform/fonts"]
+
+[dependencies]
+latch-core = { path = "../latch-core" }
+latch-platform = { path = "../latch-platform", default-features = false, features = ["render"] }
+clap.workspace = true
+libc.workspace = true
+zeroize.workspace = true
+smithay-client-toolkit.workspace = true
+tiny-skia.workspace = true

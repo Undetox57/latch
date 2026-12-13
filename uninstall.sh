@@ -2,7 +2,10 @@
 set -euo pipefail
 
 pkill -f "latch daemon" || true
-sudo rm -f /usr/local/bin/latch
+pkill -f "latchctl daemon" || true
+for bin in latch latchctl latch-lock latch-watchdog latch-editor; do
+  sudo rm -f "/usr/local/bin/$bin"
+done
 rm -f "$HOME/.local/share/applications/latch-editor.desktop"
 
 echo "Latch kaldirildi."

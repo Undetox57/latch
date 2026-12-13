@@ -1,0 +1,9 @@
+[package]
+name = "latch-watchdog"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[dependencies]
+latch-core = { path = "../latch-core" }
+clap.workspace = true

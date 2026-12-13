@@ -1,0 +1,20 @@
+[package]
+name = "latch-platform"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[features]
+default = ["render", "wallpaper", "fonts", "logind"]
+render = ["dep:tiny-skia"]
+wallpaper = ["render", "dep:image"]
+fonts = ["render", "dep:ab_glyph"]
+logind = ["dep:zbus"]
+
+[dependencies]
+latch-core = { path = "../latch-core" }
+libc.workspace = true
+tiny-skia = { workspace = true, optional = true }
+image = { workspace = true, optional = true }
+ab_glyph = { workspace = true, optional = true }
+zbus = { workspace = true, optional = true }

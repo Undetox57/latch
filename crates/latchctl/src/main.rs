@@ -1,29 +1,38 @@
 mod daemon;
-mod editor;
-mod lock;
-mod render;
 
 use clap::{Parser, Subcommand};
-use daemon::{DaemonOptions, send_daemon_command};
-use editor::EditorOutcome;
+use daemon::DaemonOptions;
+use latch_core::audit::{append_audit_event, default_audit_path, read_recent_audit_events};
 use latch_core::auth::{authenticate_current_user, current_username, resolve_pam_service};
 use latch_core::pretest::{
     PretestStatus, config_fingerprint, default_state_path, record_pretest_pass,
     verify_pretest_state,
 };
-use latch_core::{LatchConfig, default_config_path, load_config};
+use latch_core::recovery::{default_recovery_path, generate_recovery_codes, recovery_stats};
+use latch_core::{LatchConfig, load_config, load_config_with_migration, resolve_sibling_binary};
+use latch_platform::ipc::{notify_waybar, send_daemon_command};
 use std::fs;
 use std::io::{self, BufRead, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
-use std::thread;
-use std::time::Duration;
+use std::path::PathBuf;
+use std::process::{Command, ExitCode};
 
 #[derive(Parser)]
-#[command(name = "latch", about = "Niri/Wayland icin guvenli kilit ekrani")]
+#[command(
+    name = "latch",
+    version,
+    about = "Niri/Wayland icin moduler guvenli kilit platformu"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Subcommand)]
+enum RecoveryAction {
+    /// 8 adet yeni tek kullanimlik cevrimdisi kurtarma kodu uretir (eskileri gecersiz kilar)
+    Generate,
+    /// Kalan kullanilmamis kurtarma kodu sayisini gosterir
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -38,7 +47,7 @@ enum Commands {
         #[arg(short, long)]
         config: Option<PathBuf>,
     },
-    /// Aktif yapilandirma, PAM servisi, on-test ve daemon durumunu gosterir
+    /// Aktif yapilandirma, PAM servisi, on-test, kurtarma ve daemon durumunu gosterir
     Status {
         #[arg(short, long)]
         config: Option<PathBuf>,
@@ -48,12 +57,23 @@ enum Commands {
         #[arg(short, long)]
         config: Option<PathBuf>,
     },
-    /// Canli Wayland onizlemeli Soft-Edge tema ve zamanlayici editorunu acar
+    /// Cevrimdisi acil kurtarma kodlarini yonetir (K5)
+    Recovery {
+        #[command(subcommand)]
+        action: RecoveryAction,
+    },
+    /// Kilit ve guvenlik olay gunlugunu goruntuler (E2)
+    Log {
+        /// Gosterilecek son kayit sayisi
+        #[arg(short = 'n', long, default_value_t = 20)]
+        lines: usize,
+    },
+    /// Bagimsiz Soft-Edge GUI editorunu (`latch-editor`) baslatir
     Editor {
         #[arg(short, long)]
         config: Option<PathBuf>,
     },
-    /// Wayland ext-session-lock-v1 kilit ekranini baslatir
+    /// Watchdog gozetiminde Wayland kilit ekranini (`latch-watchdog` -> `latch-lock`) baslatir
     Lock {
         #[arg(short, long)]
         config: Option<PathBuf>,
@@ -63,24 +83,25 @@ enum Commands {
         /// Kilitlendikten sonraki ilk N saniyede hareket/tusla sifresiz acilma suresi
         #[arg(long, default_value_t = 0)]
         grace: u64,
+        /// Dogrudan K1 Degistirilemez Celik Cekirdek modunda kilitle
+        #[arg(long)]
+        steel: bool,
+        /// K4 watchdog cokme kurtarma testini tetikler
+        #[arg(long, hide = true)]
+        simulate_crash: bool,
     },
     /// Bosta kalma (ext-idle-notify-v1), DPMS ve uyku oncesi kilit servisini baslatir
     Daemon {
         #[arg(short, long)]
         config: Option<PathBuf>,
-        /// Test amacli kilit suresini (saniye) gecici olarak degistirir
         #[arg(long)]
         lock_after: Option<u64>,
-        /// Test amacli ekran kapatma suresini (saniye) gecici olarak degistirir
         #[arg(long)]
         dpms_after: Option<u64>,
-        /// Baslatilan kilide guvenlik sayaci (saniye) aktarir
         #[arg(long)]
         dev_timeout: Option<u64>,
-        /// DPMS komutunu calistirmak yerine yalnizca log yazar (ic ice test icin)
         #[arg(long)]
         no_dpms: bool,
-        /// systemd-logind uyku izleyicisini devre disi birakir
         #[arg(long)]
         no_sleep_hook: bool,
     },
@@ -117,7 +138,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Commands::Validate { config } => {
-            let (cfg, path) = match load_config(config.as_deref()) {
+            let (cfg, path, migrated) = match load_config_with_migration(config.as_deref()) {
                 Ok(res) => res,
                 Err(err) => {
                     eprintln!("{err}");
@@ -129,7 +150,17 @@ fn main() -> ExitCode {
                     let source = path
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| "yerlesik varsayilan".into());
-                    println!("Yapilandirma gecerli ({source}).");
+                    if migrated {
+                        println!(
+                            "Yapilandirma gecerli ({source}) [otomatik sema gocu: v{}].",
+                            cfg.schema_version
+                        );
+                    } else {
+                        println!(
+                            "Yapilandirma gecerli ({source}, sema v{}).",
+                            cfg.schema_version
+                        );
+                    }
                     ExitCode::SUCCESS
                 }
                 Err(errors) => {
@@ -141,7 +172,7 @@ fn main() -> ExitCode {
             }
         }
         Commands::Status { config } => {
-            let (cfg, path) = match load_config(config.as_deref()) {
+            let (cfg, path, migrated) = match load_config_with_migration(config.as_deref()) {
                 Ok(res) => res,
                 Err(err) => {
                     eprintln!("{err}");
@@ -160,11 +191,23 @@ fn main() -> ExitCode {
             let service = resolve_pam_service(&cfg.general.pam_service);
             let fp = config_fingerprint(&cfg);
             let state_path = default_state_path();
+            let recovery_path = default_recovery_path();
+            let audit_path = default_audit_path();
 
+            println!("Surum        : v{}", env!("CARGO_PKG_VERSION"));
             println!(
                 "Yapilandirma : {}",
                 path.map(|p| p.display().to_string())
                     .unwrap_or_else(|| "yerlesik varsayilan".into())
+            );
+            println!(
+                "Sema Surumu  : v{}{}",
+                cfg.schema_version,
+                if migrated {
+                    " (eski dosyadan bellekte guncellendi)"
+                } else {
+                    ""
+                }
             );
             println!("Kullanici    : {user}");
             println!("PAM Servisi  : {service}");
@@ -179,6 +222,17 @@ fn main() -> ExitCode {
                     println!("On-Test      : GEREKLI ({reason})");
                 }
             }
+            match recovery_stats(&recovery_path) {
+                Ok(Some(stats)) => println!(
+                    "Kurtarma Kodu: {}/{} kalan ({})",
+                    stats.remaining,
+                    stats.total,
+                    recovery_path.display()
+                ),
+                Ok(None) => println!("Kurtarma Kodu: Olusturulmadi (`latch recovery generate`)"),
+                Err(err) => println!("Kurtarma Kodu: HATA ({err})"),
+            }
+            println!("Denetim Logu : {}", audit_path.display());
             match send_daemon_command("status").as_deref() {
                 Ok("active") => println!("Daemon       : AKTIF"),
                 Ok("paused") => println!("Daemon       : DURAKLATILDI (kafein modu)"),
@@ -197,56 +251,89 @@ fn main() -> ExitCode {
             };
             run_interactive_pretest(&cfg)
         }
-        Commands::Editor { config } => {
-            let (cfg, loaded_path) = match load_config(config.as_deref()) {
-                Ok(res) => res,
+        Commands::Recovery { action } => {
+            let path = default_recovery_path();
+            match action {
+                RecoveryAction::Generate => match generate_recovery_codes(&path) {
+                    Ok(codes) => {
+                        append_audit_event(
+                            &default_audit_path(),
+                            "RECOVERY_GEN",
+                            &format!("count={}", codes.len()),
+                        );
+                        println!(
+                            "8 adet tek kullanimlik kurtarma kodu uretildi ({}):",
+                            path.display()
+                        );
+                        println!(
+                            "Bu kodlari guvenli bir yere not edin; bir daha gosterilmezler.\n"
+                        );
+                        for (i, code) in codes.iter().enumerate() {
+                            println!("  {}. {code}", i + 1);
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("Kurtarma kodlari uretilemedi: {err}");
+                        ExitCode::FAILURE
+                    }
+                },
+                RecoveryAction::Status => match recovery_stats(&path) {
+                    Ok(Some(stats)) => {
+                        println!(
+                            "Kalan kurtarma kodu: {}/{} ({})",
+                            stats.remaining,
+                            stats.total,
+                            path.display()
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Ok(None) => {
+                        println!(
+                            "Henuz kurtarma kodu olusturulmadi. Uretmek icin: latch recovery generate"
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("{err}");
+                        ExitCode::FAILURE
+                    }
+                },
+            }
+        }
+        Commands::Log { lines } => {
+            let path = default_audit_path();
+            match read_recent_audit_events(&path, lines) {
+                Ok(entries) if entries.is_empty() => {
+                    println!("Henuz guvenlik olay kaydi yok ({}).", path.display());
+                    ExitCode::SUCCESS
+                }
+                Ok(entries) => {
+                    for line in entries {
+                        println!("{line}");
+                    }
+                    ExitCode::SUCCESS
+                }
                 Err(err) => {
                     eprintln!("{err}");
-                    return ExitCode::FAILURE;
+                    ExitCode::FAILURE
                 }
-            };
-            let target_path = config
-                .clone()
-                .or(loaded_path)
-                .unwrap_or_else(default_config_path);
-
-            match editor::run_editor(cfg) {
-                Ok(EditorOutcome::Cancelled) => {
-                    println!("Degisiklik kaydedilmedi.");
-                    ExitCode::SUCCESS
-                }
-                Ok(EditorOutcome::Approved {
-                    config: new_cfg,
-                    pam_service,
-                }) => {
-                    let serialized = match toml::to_string_pretty(&new_cfg) {
-                        Ok(s) => s,
-                        Err(err) => {
-                            eprintln!("TOML serilestirme hatasi: {err}");
-                            return ExitCode::FAILURE;
-                        }
-                    };
-                    if let Some(parent) = target_path.parent() {
-                        let _ = fs::create_dir_all(parent);
-                    }
-                    if let Err(err) = fs::write(&target_path, serialized) {
-                        eprintln!("Dosya yazilamadi ({}): {err}", target_path.display());
-                        return ExitCode::FAILURE;
-                    }
-                    let state_path = default_state_path();
-                    if let Err(err) = record_pretest_pass(&new_cfg, &pam_service, &state_path) {
-                        eprintln!("Onay kaydi yazilamadi: {err}");
-                        return ExitCode::FAILURE;
-                    }
-                    println!(
-                        "Yapilandirma kaydedildi ve onaylandi -> {}",
-                        target_path.display()
-                    );
-                    restart_running_daemon(config.as_deref());
-                    ExitCode::SUCCESS
-                }
+            }
+        }
+        Commands::Editor { config } => {
+            let editor_bin = resolve_sibling_binary("latch-editor");
+            let mut cmd = Command::new(&editor_bin);
+            if let Some(path) = config {
+                cmd.arg("--config").arg(path);
+            }
+            match cmd.status() {
+                Ok(status) if status.success() => ExitCode::SUCCESS,
+                Ok(_) => ExitCode::FAILURE,
                 Err(err) => {
-                    eprintln!("Latch editor hatasi: {err}");
+                    eprintln!(
+                        "latch-editor baslatilamadi ({}): {err}",
+                        editor_bin.display()
+                    );
                     ExitCode::FAILURE
                 }
             }
@@ -255,33 +342,58 @@ fn main() -> ExitCode {
             config,
             dev_timeout,
             grace,
+            steel,
+            simulate_crash,
         } => {
-            let (cfg, _) = match load_config(config.as_deref()) {
-                Ok(res) => res,
-                Err(err) => {
-                    eprintln!("{err}");
+            if !steel {
+                let (cfg, _) = match load_config(config.as_deref()) {
+                    Ok(res) => res,
+                    Err(err) => {
+                        eprintln!("{err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                if let Err(errors) = cfg.validate() {
+                    eprintln!("Kilit baslatilamadi; yapilandirma gecersiz:");
+                    for err in errors {
+                        eprintln!("- {err}");
+                    }
                     return ExitCode::FAILURE;
                 }
-            };
-            if let Err(errors) = cfg.validate() {
-                eprintln!("Kilit baslatilamadi; yapilandirma gecersiz:");
-                for err in errors {
-                    eprintln!("- {err}");
+                let state_path = default_state_path();
+                if let PretestStatus::Required(reason) = verify_pretest_state(&cfg, &state_path) {
+                    eprintln!("Kilit reddedildi (Zorunlu On-Test): {reason}");
+                    eprintln!("Once `latch test` calistirip bu yapilandirmayi onaylayin.");
+                    return ExitCode::FAILURE;
                 }
-                return ExitCode::FAILURE;
             }
 
-            let state_path = default_state_path();
-            if let PretestStatus::Required(reason) = verify_pretest_state(&cfg, &state_path) {
-                eprintln!("Kilit reddedildi (Zorunlu On-Test): {reason}");
-                eprintln!("Once `latch test` calistirip bu yapilandirmayi onaylayin.");
-                return ExitCode::FAILURE;
+            let watchdog_bin = resolve_sibling_binary("latch-watchdog");
+            let mut cmd = Command::new(&watchdog_bin);
+            if let Some(path) = config {
+                cmd.arg("--config").arg(path);
+            }
+            if let Some(timeout) = dev_timeout {
+                cmd.arg("--dev-timeout").arg(timeout.to_string());
+            }
+            if grace > 0 {
+                cmd.arg("--grace").arg(grace.to_string());
+            }
+            if steel {
+                cmd.arg("--steel");
+            }
+            if simulate_crash {
+                cmd.arg("--simulate-crash");
             }
 
-            match lock::run_lock(cfg, dev_timeout, grace) {
-                Ok(()) => ExitCode::SUCCESS,
+            match cmd.status() {
+                Ok(status) if status.success() => ExitCode::SUCCESS,
+                Ok(_) => ExitCode::FAILURE,
                 Err(err) => {
-                    eprintln!("Latch kilit hatasi: {err}");
+                    eprintln!(
+                        "latch-watchdog baslatilamadi ({}): {err}",
+                        watchdog_bin.display()
+                    );
                     ExitCode::FAILURE
                 }
             }
@@ -406,37 +518,6 @@ fn run_interactive_pretest(cfg: &LatchConfig) -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-fn restart_running_daemon(explicit_config: Option<&Path>) {
-    if send_daemon_command("status").is_err() {
-        return;
-    }
-    let _ = send_daemon_command("quit");
-    thread::sleep(Duration::from_millis(200));
-
-    if let Ok(exe) = std::env::current_exe() {
-        let mut cmd = Command::new(exe);
-        cmd.arg("daemon");
-        if let Some(path) = explicit_config {
-            cmd.arg("--config").arg(path);
-        }
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if cmd.spawn().is_ok() {
-            println!("latch daemon yeni ayarlarla yeniden baslatildi.");
-            notify_waybar();
-        }
-    }
-}
-
-fn notify_waybar() {
-    let _ = Command::new("pkill")
-        .args(["-RTMIN+8", "waybar"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
 }
 
 fn run_ipc_cli(cmd: &str) -> ExitCode {

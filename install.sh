@@ -6,11 +6,13 @@ if ! command -v cargo >/dev/null 2>&1; then
   exit 1
 fi
 
-echo "[1/4] Release ikilisi derleniyor..."
-cargo build --release -p latch
+echo "[1/4] Tum moduler release ikilileri derleniyor..."
+cargo build --release --workspace
 
-echo "[2/4] /usr/local/bin/latch kuruluyor..."
-sudo install -Dm755 target/release/latch /usr/local/bin/latch
+echo "[2/4] /usr/local/bin altina kuruluyor..."
+for bin in latch latchctl latch-lock latch-watchdog latch-editor; do
+  sudo install -Dm755 "target/release/$bin" "/usr/local/bin/$bin"
+done
 
 echo "[3/4] PAM profili kontrol ediliyor (/etc/pam.d/latch)..."
 if [ ! -f /etc/pam.d/latch ]; then
@@ -26,7 +28,7 @@ cat << 'DESKTOP' > "$HOME/.local/share/applications/latch-editor.desktop"
 [Desktop Entry]
 Name=Latch Editör
 Comment=Latch kilit ekranı tema ve zamanlayıcı düzenleyicisi
-Exec=/usr/local/bin/latch editor
+Exec=/usr/local/bin/latch-editor
 Icon=preferences-desktop-screensaver
 Terminal=false
 Type=Application
@@ -39,6 +41,5 @@ if [ ! -f "$CFG_PATH" ]; then
 fi
 
 echo ""
-echo "Kurulum tamamlandi. Ilk kullanimda zorunlu on-testi calistirin:"
-echo "  latch test"
-echo "  latch status"
+echo "Kurulum tamamlandi (v0.5.0 moduler omurga):"
+echo "  latch, latchctl, latch-lock, latch-watchdog, latch-editor"

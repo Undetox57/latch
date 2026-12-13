@@ -1,8 +1,15 @@
+use crate::battery::BatteryInfo;
+use crate::bitmap_font::draw_centered_bitmap_text;
+#[cfg(feature = "fonts")]
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
+#[cfg(feature = "wallpaper")]
 use image::RgbaImage;
+#[cfg(feature = "wallpaper")]
 use image::imageops::{FilterType, crop_imm, resize};
 use latch_core::{LatchConfig, ThemeConfig};
+#[cfg(feature = "fonts")]
 use std::fs;
+#[cfg(any(feature = "wallpaper", feature = "fonts"))]
 use std::path::Path;
 use tiny_skia::{Color, FillRule, Paint, Path as SkiaPath, PathBuilder, Pixmap, Stroke, Transform};
 
@@ -13,14 +20,10 @@ pub enum VisualState {
     Error,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BatteryInfo {
-    pub percent: u8,
-    pub charging: bool,
-}
-
 pub struct RenderAssets {
+    #[cfg(feature = "wallpaper")]
     wallpaper: Option<RgbaImage>,
+    #[cfg(feature = "fonts")]
     font: Option<FontArc>,
 }
 
@@ -37,6 +40,19 @@ pub struct FrameView<'a> {
     pub status_override: Option<&'a str>,
 }
 
+/// K1 Celik Cekirdek (degistirilemez yedek kilit) gorunum verisi.
+pub struct SteelFrameView<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub username: &'a str,
+    pub dot_count: usize,
+    pub state: VisualState,
+    pub caps_lock: bool,
+    pub status_override: Option<&'a str>,
+    pub dev_timeout_ratio: Option<f32>,
+}
+
+#[cfg(feature = "fonts")]
 const FONT_FALLBACKS: &[&str] = &[
     "/usr/share/fonts/truetype/noto/NotoSans-Medium.ttf",
     "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
@@ -45,11 +61,13 @@ const FONT_FALLBACKS: &[&str] = &[
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
 ];
 
+#[cfg(feature = "fonts")]
 const MONTHS_TR: &[&str] = &[
     "Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran", "Temmuz", "Ağustos", "Eylül", "Ekim",
     "Kasım", "Aralık",
 ];
 
+#[cfg(feature = "fonts")]
 const DAYS_TR: &[&str] = &[
     "Pazar",
     "Pazartesi",
@@ -62,6 +80,9 @@ const DAYS_TR: &[&str] = &[
 
 impl RenderAssets {
     pub fn load(config: &LatchConfig) -> Self {
+        let _ = config;
+
+        #[cfg(feature = "wallpaper")]
         let wallpaper = config
             .general
             .wallpaper
@@ -69,6 +90,7 @@ impl RenderAssets {
             .and_then(|path| image::open(path).ok())
             .map(|img| img.to_rgba8());
 
+        #[cfg(feature = "fonts")]
         let font = config
             .theme
             .font_path
@@ -80,14 +102,21 @@ impl RenderAssets {
                     .find_map(|p| load_font_from_path(Path::new(p)))
             });
 
-        Self { wallpaper, font }
+        Self {
+            #[cfg(feature = "wallpaper")]
+            wallpaper,
+            #[cfg(feature = "fonts")]
+            font,
+        }
     }
 
-    pub(crate) fn font(&self) -> Option<&FontArc> {
+    #[cfg(feature = "fonts")]
+    pub fn font(&self) -> Option<&FontArc> {
         self.font.as_ref()
     }
 
-    pub(crate) fn reload_wallpaper(&mut self, path: Option<&Path>) {
+    #[cfg(feature = "wallpaper")]
+    pub fn reload_wallpaper(&mut self, path: Option<&Path>) {
         self.wallpaper = path
             .and_then(|p| image::open(p).ok())
             .map(|img| img.to_rgba8());
@@ -101,29 +130,29 @@ impl RenderAssets {
         let mut pixmap = Pixmap::new(width, height)?;
         let bg_rgb = parse_hex_rgb(&theme.background);
 
-        let Some(src) = &self.wallpaper else {
-            pixmap.fill(Color::from_rgba8(bg_rgb[0], bg_rgb[1], bg_rgb[2], 255));
+        #[cfg(feature = "wallpaper")]
+        if let Some(src) = &self.wallpaper {
+            let scaled = cover_resize(src, width, height);
+            let dim = theme.wallpaper_dim.clamp(0.0, 1.0);
+            let keep = 1.0 - dim;
+            let bg_r = f32::from(bg_rgb[0]) * dim;
+            let bg_g = f32::from(bg_rgb[1]) * dim;
+            let bg_b = f32::from(bg_rgb[2]) * dim;
+
+            for (src_px, dst_px) in scaled
+                .as_raw()
+                .chunks_exact(4)
+                .zip(pixmap.data_mut().chunks_exact_mut(4))
+            {
+                dst_px[0] = (f32::from(src_px[0]) * keep + bg_r).round() as u8;
+                dst_px[1] = (f32::from(src_px[1]) * keep + bg_g).round() as u8;
+                dst_px[2] = (f32::from(src_px[2]) * keep + bg_b).round() as u8;
+                dst_px[3] = 255;
+            }
             return Some(pixmap);
-        };
-
-        let scaled = cover_resize(src, width, height);
-        let dim = theme.wallpaper_dim.clamp(0.0, 1.0);
-        let keep = 1.0 - dim;
-        let bg_r = f32::from(bg_rgb[0]) * dim;
-        let bg_g = f32::from(bg_rgb[1]) * dim;
-        let bg_b = f32::from(bg_rgb[2]) * dim;
-
-        for (src_px, dst_px) in scaled
-            .as_raw()
-            .chunks_exact(4)
-            .zip(pixmap.data_mut().chunks_exact_mut(4))
-        {
-            dst_px[0] = (f32::from(src_px[0]) * keep + bg_r).round() as u8;
-            dst_px[1] = (f32::from(src_px[1]) * keep + bg_g).round() as u8;
-            dst_px[2] = (f32::from(src_px[2]) * keep + bg_b).round() as u8;
-            dst_px[3] = 255;
         }
 
+        pixmap.fill(Color::from_rgba8(bg_rgb[0], bg_rgb[1], bg_rgb[2], 255));
         Some(pixmap)
     }
 }
@@ -133,28 +162,170 @@ pub fn current_minute_key() -> (i32, i32) {
     (tm.tm_hour, tm.tm_min)
 }
 
-pub fn read_battery_info() -> Option<BatteryInfo> {
-    let entries = fs::read_dir("/sys/class/power_supply").ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let kind = fs::read_to_string(path.join("type")).unwrap_or_default();
-        if kind.trim() != "Battery" {
-            continue;
-        }
-        let Ok(cap_raw) = fs::read_to_string(path.join("capacity")) else {
-            continue;
-        };
-        let Ok(percent) = cap_raw.trim().parse::<u8>() else {
-            continue;
-        };
-        let status_raw = fs::read_to_string(path.join("status")).unwrap_or_default();
-        let charging = matches!(status_raw.trim(), "Charging" | "Full");
-        return Some(BatteryInfo {
-            percent: percent.min(100),
-            charging,
-        });
+/// K1: Degistirilemez Celik Cekirdek cizimi (sifir tema, sifir font dosyasi, sifir GPU).
+pub fn render_steel_frame(view: &SteelFrameView<'_>) -> Option<Pixmap> {
+    if view.width == 0 || view.height == 0 {
+        return None;
     }
-    None
+
+    let mut pixmap = Pixmap::new(view.width, view.height)?;
+    let wf = view.width as f32;
+    let hf = view.height as f32;
+
+    let bg = Color::from_rgba8(14, 16, 20, 255);
+    let surface = Color::from_rgba8(24, 28, 34, 255);
+    let border = Color::from_rgba8(74, 85, 104, 255);
+    let text_primary = Color::from_rgba8(240, 244, 248, 255);
+    let text_secondary = Color::from_rgba8(154, 160, 170, 255);
+    let accent = Color::from_rgba8(214, 184, 141, 255);
+    let danger = Color::from_rgba8(224, 108, 117, 255);
+
+    let primary_rgb = [240, 244, 248];
+    let secondary_rgb = [154, 160, 170];
+    let accent_rgb = [214, 184, 141];
+    let danger_rgb = [224, 108, 117];
+
+    pixmap.fill(bg);
+
+    let (hour, min) = current_minute_key();
+    let clock_str = format!("{hour:02}:{min:02}");
+
+    let card_w = 420.0_f32.min(wf - 32.0).max(240.0);
+    let card_h = 220.0_f32.min(hf - 32.0).max(160.0);
+    let card_x = (wf - card_w) * 0.5;
+    let card_y = (hf - card_h) * 0.5;
+
+    if hf >= 340.0 {
+        draw_centered_bitmap_text(
+            &mut pixmap,
+            &clock_str,
+            4,
+            wf * 0.5,
+            card_y - 64.0,
+            primary_rgb,
+        );
+        draw_centered_bitmap_text(
+            &mut pixmap,
+            "LATCH CELIK CEKIRDEK (K1)",
+            2,
+            wf * 0.5,
+            card_y - 26.0,
+            accent_rgb,
+        );
+    }
+
+    let status_color = match view.state {
+        VisualState::Idle => accent,
+        VisualState::Verifying => text_secondary,
+        VisualState::Error => danger,
+    };
+
+    if let Some(card) = rounded_rect(card_x, card_y, card_w, card_h, 10.0) {
+        fill_path(&mut pixmap, &card, surface);
+        stroke_path(
+            &mut pixmap,
+            &card,
+            if view.state == VisualState::Error {
+                danger
+            } else {
+                border
+            },
+            2.0,
+        );
+    }
+
+    draw_padlock(
+        &mut pixmap,
+        card_x + card_w * 0.5,
+        card_y + 38.0,
+        status_color,
+    );
+
+    let (label, label_rgb) = match (view.status_override, view.state) {
+        (Some(custom), VisualState::Error) => (custom, danger_rgb),
+        (Some(custom), VisualState::Verifying) => (custom, accent_rgb),
+        (Some(custom), VisualState::Idle) => (custom, accent_rgb),
+        (None, VisualState::Idle) => (view.username, secondary_rgb),
+        (None, VisualState::Verifying) => ("DOGRULANIYOR...", accent_rgb),
+        (None, VisualState::Error) => ("PAROLA HATALI", danger_rgb),
+    };
+    draw_centered_bitmap_text(
+        &mut pixmap,
+        label,
+        2,
+        card_x + card_w * 0.5,
+        card_y + 68.0,
+        label_rgb,
+    );
+
+    let pill_w = card_w - 48.0;
+    let pill_h = 46.0;
+    let pill_x = card_x + 24.0;
+    let pill_y = card_y + 98.0;
+
+    if let Some(pill) = rounded_rect(pill_x, pill_y, pill_w, pill_h, 8.0) {
+        fill_path(&mut pixmap, &pill, bg);
+        stroke_path(&mut pixmap, &pill, status_color, 1.8);
+    }
+
+    let dots = view.dot_count.min(24);
+    if dots > 0 {
+        let spacing = 12.0_f32;
+        let total_w = (dots as f32 - 1.0) * spacing;
+        let start_x = pill_x + (pill_w - total_w) * 0.5;
+        let cy = pill_y + pill_h * 0.5;
+        let dot_color = match view.state {
+            VisualState::Error => danger,
+            VisualState::Verifying => text_secondary,
+            VisualState::Idle => text_primary,
+        };
+        for i in 0..dots {
+            if let Some(c) = PathBuilder::from_circle(start_x + i as f32 * spacing, cy, 4.0) {
+                fill_path(&mut pixmap, &c, dot_color);
+            }
+        }
+    } else {
+        draw_centered_bitmap_text(
+            &mut pixmap,
+            "PAROLA VEYA KURTARMA KODU",
+            1,
+            pill_x + pill_w * 0.5,
+            pill_y + 19.0,
+            secondary_rgb,
+        );
+    }
+
+    let strip_w = card_w - 48.0;
+    let strip_x = card_x + 24.0;
+    let strip_y = card_y + card_h - 24.0;
+    if let Some(track) = rounded_rect(strip_x, strip_y, strip_w, 4.0, 2.0) {
+        fill_path(&mut pixmap, &track, border);
+    }
+    let ratio = view
+        .dev_timeout_ratio
+        .unwrap_or(if view.state == VisualState::Error {
+            1.0
+        } else {
+            0.0
+        });
+    if ratio > 0.01
+        && let Some(active) = rounded_rect(strip_x, strip_y, (strip_w * ratio).max(6.0), 4.0, 2.0)
+    {
+        fill_path(&mut pixmap, &active, status_color);
+    }
+
+    if view.caps_lock {
+        draw_centered_bitmap_text(
+            &mut pixmap,
+            "CAPS LOCK ACIK",
+            2,
+            wf * 0.5,
+            card_y + card_h + 18.0,
+            accent_rgb,
+        );
+    }
+
+    Some(pixmap)
 }
 
 pub fn render_lock_frame(assets: &RenderAssets, view: &FrameView<'_>) -> Option<Pixmap> {
@@ -180,51 +351,64 @@ pub fn render_lock_frame(assets: &RenderAssets, view: &FrameView<'_>) -> Option<
         && wf >= 260.0
         && hf >= 180.0
     {
-        draw_battery_pill(
-            &mut pixmap,
-            assets.font.as_ref(),
-            battery,
-            view.theme,
-            surface,
-            border,
-            text_primary,
-            accent,
-            danger,
-            text_primary_rgb,
-            accent_rgb,
-            danger_rgb,
-        );
+        draw_battery_pill(&mut pixmap, assets, battery, view.theme, surface, border);
     }
 
     let card_w = 380.0_f32.min(wf - 32.0).max(220.0);
     let card_h = 204.0_f32.min(hf - 32.0).max(150.0);
 
-    let show_clock = assets.font.is_some() && hf >= 340.0;
+    let show_clock = hf >= 340.0;
     let clock_block_h = if show_clock { 108.0 } else { 0.0 };
     let group_top = ((hf - (clock_block_h + card_h)) * 0.5).max(20.0);
 
-    if show_clock && let Some(font) = &assets.font {
-        let (time_str, date_str) = format_turkish_clock_and_date();
-        draw_centered_text(
-            &mut pixmap,
-            font,
-            &time_str,
-            58.0,
-            wf * 0.5,
-            group_top + 52.0,
-            text_primary_rgb,
-            0.96,
-        );
-        draw_centered_text(
-            &mut pixmap,
-            font,
-            &date_str,
-            16.0,
-            wf * 0.5,
-            group_top + 82.0,
-            text_secondary_rgb,
-            0.92,
-        );
+    if show_clock {
+        #[cfg(feature = "fonts")]
+        if let Some(font) = &assets.font {
+            let (time_str, date_str) = format_turkish_clock_and_date();
+            draw_centered_text(
+                &mut pixmap,
+                font,
+                &time_str,
+                58.0,
+                wf * 0.5,
+                group_top + 52.0,
+                text_primary_rgb,
+                0.96,
+            );
+            draw_centered_text(
+                &mut pixmap,
+                font,
+                &date_str,
+                16.0,
+                wf * 0.5,
+                group_top + 82.0,
+                text_secondary_rgb,
+                0.92,
+            );
+        } else {
+            let (h, m) = current_minute_key();
+            draw_centered_bitmap_text(
+                &mut pixmap,
+                &format!("{h:02}:{m:02}"),
+                4,
+                wf * 0.5,
+                group_top + 28.0,
+                text_primary_rgb,
+            );
+        }
+
+        #[cfg(not(feature = "fonts"))]
+        {
+            let (h, m) = current_minute_key();
+            draw_centered_bitmap_text(
+                &mut pixmap,
+                &format!("{h:02}:{m:02}"),
+                4,
+                wf * 0.5,
+                group_top + 28.0,
+                text_primary_rgb,
+            );
+        }
     }
 
     let card_x = (wf - card_w) * 0.5;
@@ -253,22 +437,24 @@ pub fn render_lock_frame(assets: &RenderAssets, view: &FrameView<'_>) -> Option<
         status_color,
     );
 
+    let (label, label_rgb) = match (view.status_override, view.state) {
+        (Some(custom), VisualState::Error) => (custom, danger_rgb),
+        (Some(custom), VisualState::Verifying) => (custom, accent_rgb),
+        (Some(custom), VisualState::Idle) => (
+            custom,
+            if view.grace_ratio.is_some() {
+                accent_rgb
+            } else {
+                text_secondary_rgb
+            },
+        ),
+        (None, VisualState::Idle) => (view.username, text_secondary_rgb),
+        (None, VisualState::Verifying) => ("Doğrulanıyor...", accent_rgb),
+        (None, VisualState::Error) => ("Parola hatalı", danger_rgb),
+    };
+
+    #[cfg(feature = "fonts")]
     if let Some(font) = &assets.font {
-        let (label, label_rgb) = match (view.status_override, view.state) {
-            (Some(custom), VisualState::Error) => (custom, danger_rgb),
-            (Some(custom), VisualState::Verifying) => (custom, accent_rgb),
-            (Some(custom), VisualState::Idle) => (
-                custom,
-                if view.grace_ratio.is_some() {
-                    accent_rgb
-                } else {
-                    text_secondary_rgb
-                },
-            ),
-            (None, VisualState::Idle) => (view.username, text_secondary_rgb),
-            (None, VisualState::Verifying) => ("Doğrulanıyor...", accent_rgb),
-            (None, VisualState::Error) => ("Parola hatalı", danger_rgb),
-        };
         let label_size = if label.chars().count() > 26 {
             13.0
         } else {
@@ -284,7 +470,26 @@ pub fn render_lock_frame(assets: &RenderAssets, view: &FrameView<'_>) -> Option<
             label_rgb,
             0.95,
         );
+    } else {
+        draw_centered_bitmap_text(
+            &mut pixmap,
+            label,
+            2,
+            card_x + card_w * 0.5,
+            card_y + 66.0,
+            label_rgb,
+        );
     }
+
+    #[cfg(not(feature = "fonts"))]
+    draw_centered_bitmap_text(
+        &mut pixmap,
+        label,
+        2,
+        card_x + card_w * 0.5,
+        card_y + 66.0,
+        label_rgb,
+    );
 
     let pill_w = card_w - 56.0;
     let pill_h = 46.0;
@@ -377,6 +582,7 @@ pub fn render_lock_frame(assets: &RenderAssets, view: &FrameView<'_>) -> Option<
         {
             fill_path(&mut pixmap, &badge, surface);
             stroke_path(&mut pixmap, &badge, accent, 1.2);
+            #[cfg(feature = "fonts")]
             if let Some(font) = &assets.font {
                 draw_centered_text(
                     &mut pixmap,
@@ -388,29 +594,49 @@ pub fn render_lock_frame(assets: &RenderAssets, view: &FrameView<'_>) -> Option<
                     accent_rgb,
                     0.96,
                 );
+            } else {
+                draw_centered_bitmap_text(
+                    &mut pixmap,
+                    "CAPS LOCK ACIK",
+                    1,
+                    wf * 0.5,
+                    badge_y + 10.0,
+                    accent_rgb,
+                );
             }
+            #[cfg(not(feature = "fonts"))]
+            draw_centered_bitmap_text(
+                &mut pixmap,
+                "CAPS LOCK ACIK",
+                1,
+                wf * 0.5,
+                badge_y + 10.0,
+                accent_rgb,
+            );
         }
     }
 
     Some(pixmap)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_battery_pill(
     pixmap: &mut Pixmap,
-    font: Option<&FontArc>,
+    assets: &RenderAssets,
     battery: BatteryInfo,
     theme: &ThemeConfig,
     surface: Color,
     border: Color,
-    text_primary: Color,
-    accent: Color,
-    danger: Color,
-    text_primary_rgb: [u8; 3],
-    accent_rgb: [u8; 3],
-    danger_rgb: [u8; 3],
 ) {
+    let _ = assets;
     let wf = pixmap.width() as f32;
+    let text_primary = parse_hex(&theme.text_primary, 255);
+    let accent = parse_hex(&theme.accent, 255);
+    let danger = parse_hex(&theme.danger, 255);
+
+    let text_primary_rgb = parse_hex_rgb(&theme.text_primary);
+    let accent_rgb = parse_hex_rgb(&theme.accent);
+    let danger_rgb = parse_hex_rgb(&theme.danger);
+
     let is_low = !battery.charging && battery.percent <= 15;
     let (level_color, label_rgb, pill_border) = if is_low {
         (danger, danger_rgb, danger)
@@ -446,12 +672,14 @@ fn draw_battery_pill(
         fill_path(pixmap, &fill, level_color);
     }
 
-    if let Some(font) = font {
-        let label = if battery.charging {
-            format!("+{}%", battery.percent)
-        } else {
-            format!("{}%", battery.percent)
-        };
+    let label = if battery.charging {
+        format!("+{}%", battery.percent)
+    } else {
+        format!("{}%", battery.percent)
+    };
+
+    #[cfg(feature = "fonts")]
+    if let Some(font) = &assets.font {
         draw_centered_text(
             pixmap,
             font,
@@ -462,14 +690,21 @@ fn draw_battery_pill(
             label_rgb,
             0.95,
         );
+    } else {
+        draw_centered_bitmap_text(pixmap, &label, 1, pill_x + 66.0, pill_y + 11.0, label_rgb);
     }
+
+    #[cfg(not(feature = "fonts"))]
+    draw_centered_bitmap_text(pixmap, &label, 1, pill_x + 66.0, pill_y + 11.0, label_rgb);
 }
 
+#[cfg(feature = "fonts")]
 fn load_font_from_path(path: &Path) -> Option<FontArc> {
     let bytes = fs::read(path).ok()?;
     FontArc::try_from_vec(bytes).ok()
 }
 
+#[cfg(feature = "wallpaper")]
 fn cover_resize(src: &RgbaImage, target_w: u32, target_h: u32) -> RgbaImage {
     let (sw, sh) = src.dimensions();
     if sw == target_w && sh == target_h {
@@ -491,6 +726,7 @@ fn cover_resize(src: &RgbaImage, target_w: u32, target_h: u32) -> RgbaImage {
     resize(&cropped, target_w, target_h, FilterType::Triangle)
 }
 
+#[cfg(feature = "fonts")]
 fn measure_text_width(font: &FontArc, text: &str, px_size: f32) -> f32 {
     let scale = PxScale::from(px_size);
     let scaled = font.as_scaled(scale);
@@ -507,6 +743,7 @@ fn measure_text_width(font: &FontArc, text: &str, px_size: f32) -> f32 {
     total_w
 }
 
+#[cfg(feature = "fonts")]
 #[allow(clippy::too_many_arguments)]
 fn draw_text_at(
     pixmap: &mut Pixmap,
@@ -564,8 +801,9 @@ fn draw_text_at(
     }
 }
 
+#[cfg(feature = "fonts")]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_centered_text(
+pub fn draw_centered_text(
     pixmap: &mut Pixmap,
     font: &FontArc,
     text: &str,
@@ -588,8 +826,9 @@ pub(crate) fn draw_centered_text(
     );
 }
 
+#[cfg(feature = "fonts")]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_left_text(
+pub fn draw_left_text(
     pixmap: &mut Pixmap,
     font: &FontArc,
     text: &str,
@@ -602,8 +841,9 @@ pub(crate) fn draw_left_text(
     draw_text_at(pixmap, font, text, px_size, x, baseline_y, rgb, alpha_scale);
 }
 
+#[cfg(feature = "fonts")]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_right_text(
+pub fn draw_right_text(
     pixmap: &mut Pixmap,
     font: &FontArc,
     text: &str,
@@ -636,6 +876,7 @@ fn local_tm() -> libc::tm {
     }
 }
 
+#[cfg(feature = "fonts")]
 fn format_turkish_clock_and_date() -> (String, String) {
     let tm = local_tm();
     let time_str = format!("{:02}:{:02}", tm.tm_hour, tm.tm_min);
@@ -662,7 +903,7 @@ fn draw_padlock(pixmap: &mut Pixmap, cx: f32, cy: f32, color: Color) {
     }
 }
 
-pub(crate) fn rounded_rect(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Option<SkiaPath> {
+pub fn rounded_rect(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Option<SkiaPath> {
     if w <= 0.0 || h <= 0.0 {
         return None;
     }
@@ -681,14 +922,14 @@ pub(crate) fn rounded_rect(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Optio
     pb.finish()
 }
 
-pub(crate) fn fill_path(pixmap: &mut Pixmap, path: &SkiaPath, color: Color) {
+pub fn fill_path(pixmap: &mut Pixmap, path: &SkiaPath, color: Color) {
     let mut paint = Paint::default();
     paint.set_color(color);
     paint.anti_alias = true;
     pixmap.fill_path(path, &paint, FillRule::Winding, Transform::identity(), None);
 }
 
-pub(crate) fn stroke_path(pixmap: &mut Pixmap, path: &SkiaPath, color: Color, width: f32) {
+pub fn stroke_path(pixmap: &mut Pixmap, path: &SkiaPath, color: Color, width: f32) {
     let mut paint = Paint::default();
     paint.set_color(color);
     paint.anti_alias = true;
@@ -699,7 +940,7 @@ pub(crate) fn stroke_path(pixmap: &mut Pixmap, path: &SkiaPath, color: Color, wi
     pixmap.stroke_path(path, &paint, &stroke, Transform::identity(), None);
 }
 
-pub(crate) fn parse_hex_rgb(hex: &str) -> [u8; 3] {
+pub fn parse_hex_rgb(hex: &str) -> [u8; 3] {
     let bytes = hex.trim_start_matches('#');
     if bytes.len() == 6
         && let (Ok(r), Ok(g), Ok(b)) = (
@@ -713,7 +954,7 @@ pub(crate) fn parse_hex_rgb(hex: &str) -> [u8; 3] {
     [20, 22, 26]
 }
 
-pub(crate) fn parse_hex(hex: &str, alpha: u8) -> Color {
+pub fn parse_hex(hex: &str, alpha: u8) -> Color {
     let [r, g, b] = parse_hex_rgb(hex);
     Color::from_rgba8(r, g, b, alpha)
 }

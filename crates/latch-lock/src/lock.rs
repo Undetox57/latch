@@ -1,9 +1,14 @@
-use crate::render::{
-    BatteryInfo, FrameView, RenderAssets, VisualState, current_minute_key, read_battery_info,
-    render_lock_frame,
-};
 use latch_core::LatchConfig;
+use latch_core::audit::{append_audit_event, default_audit_path};
 use latch_core::auth::{authenticate_current_user, current_username};
+use latch_core::recovery::{
+    default_recovery_path, looks_like_recovery_code, verify_and_consume_recovery_code,
+};
+use latch_platform::battery::{BatteryInfo, read_battery_info};
+use latch_platform::render::{
+    FrameView, RenderAssets, SteelFrameView, VisualState, current_minute_key, render_lock_frame,
+    render_steel_frame,
+};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
@@ -26,6 +31,7 @@ use smithay_client_toolkit::{
     delegate_seat, delegate_session_lock, delegate_shm, registry_handlers,
 };
 use std::os::fd::AsRawFd;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -35,7 +41,19 @@ use zeroize::Zeroize;
 const MAX_FAILED_ATTEMPTS: u32 = 5;
 const LOCKOUT_SECS: u64 = 15;
 
+pub struct LockOptions {
+    pub dev_timeout_secs: Option<u64>,
+    pub grace_secs: u64,
+    pub steel_mode: bool,
+}
+
+enum AuthOutcome {
+    Pam(String),
+    Recovery { remaining: usize },
+}
+
 struct SurfaceEntry {
+    output: wl_output::WlOutput,
     surface: SessionLockSurface,
     width: u32,
     height: u32,
@@ -58,7 +76,9 @@ struct LatchApp {
     modifiers: Modifiers,
 
     config: LatchConfig,
-    assets: RenderAssets,
+    assets: Option<RenderAssets>,
+    steel_mode: bool,
+    audit_path: PathBuf,
     username: String,
     password: String,
     visual_state: VisualState,
@@ -66,7 +86,7 @@ struct LatchApp {
     failed_attempts: u32,
     lockout_until: Option<Instant>,
     last_lockout_sec: u64,
-    auth_rx: Option<Receiver<Result<String, String>>>,
+    auth_rx: Option<Receiver<Result<AuthOutcome, String>>>,
     dev_timeout: Option<(Instant, Duration)>,
     grace: Option<(Instant, Duration)>,
     last_grace_tick: Instant,
@@ -78,12 +98,9 @@ struct LatchApp {
     exit_error: Option<String>,
 }
 
-pub fn run_lock(
-    config: LatchConfig,
-    dev_timeout_secs: Option<u64>,
-    grace_secs: u64,
-) -> Result<(), String> {
-    let assets = RenderAssets::load(&config);
+pub fn run_lock(config: LatchConfig, options: LockOptions) -> Result<(), String> {
+    let assets = (!options.steel_mode).then(|| RenderAssets::load(&config));
+    let audit_path = default_audit_path();
     let username = current_username().unwrap_or_else(|_| "kullanici".into());
 
     let conn = Connection::connect_to_env()
@@ -115,6 +132,8 @@ pub fn run_lock(
         modifiers: Modifiers::default(),
         config,
         assets,
+        steel_mode: options.steel_mode,
+        audit_path,
         username,
         password: String::new(),
         visual_state: VisualState::Idle,
@@ -123,11 +142,13 @@ pub fn run_lock(
         lockout_until: None,
         last_lockout_sec: 0,
         auth_rx: None,
-        dev_timeout: dev_timeout_secs.map(|s| (now, Duration::from_secs(s))),
-        grace: (grace_secs > 0).then(|| (now, Duration::from_secs(grace_secs))),
+        dev_timeout: options
+            .dev_timeout_secs
+            .map(|s| (now, Duration::from_secs(s))),
+        grace: (options.grace_secs > 0).then(|| (now, Duration::from_secs(options.grace_secs))),
         last_grace_tick: now,
         last_minute: current_minute_key(),
-        battery: read_battery_info(),
+        battery: (!options.steel_mode).then(read_battery_info).flatten(),
         last_battery_check: now,
         dirty: false,
         should_exit: false,
@@ -142,6 +163,16 @@ pub fn run_lock(
         .lock(&qh)
         .map_err(|err| format!("ext-session-lock-v1 desteklenmiyor veya kilit alinamadi: {err}"))?;
     app.session_lock = Some(lock);
+
+    append_audit_event(
+        &app.audit_path,
+        if options.steel_mode {
+            "LOCK_STEEL"
+        } else {
+            "LOCK_START"
+        },
+        &format!("user={} grace={}s", app.username, options.grace_secs),
+    );
 
     let outputs: Vec<wl_output::WlOutput> = app.output_state.outputs().collect();
     for output in outputs {
@@ -197,9 +228,13 @@ impl LatchApp {
         let Some(lock) = &self.session_lock else {
             return;
         };
+        if self.surfaces.iter().any(|s| s.output == *output) {
+            return;
+        }
         let wl_surface = self.compositor_state.create_surface(qh);
         let lock_surface = lock.create_lock_surface(wl_surface, output, qh);
         self.surfaces.push(SurfaceEntry {
+            output: output.clone(),
             surface: lock_surface,
             width: 0,
             height: 0,
@@ -256,10 +291,21 @@ impl LatchApp {
         self.failed_attempts = self.failed_attempts.saturating_add(1);
         self.visual_state = VisualState::Error;
 
+        append_audit_event(
+            &self.audit_path,
+            "AUTH_FAIL",
+            &format!("attempt={}/{MAX_FAILED_ATTEMPTS}", self.failed_attempts),
+        );
+
         if self.failed_attempts >= MAX_FAILED_ATTEMPTS {
             self.error_until = None;
             self.lockout_until = Some(Instant::now() + Duration::from_secs(LOCKOUT_SECS));
             self.last_lockout_sec = LOCKOUT_SECS;
+            append_audit_event(
+                &self.audit_path,
+                "LOCKOUT",
+                &format!("duration={LOCKOUT_SECS}s"),
+            );
         } else {
             self.error_until = Some(Instant::now() + Duration::from_secs(2));
         }
@@ -269,10 +315,27 @@ impl LatchApp {
     fn tick(&mut self, conn: &Connection) {
         if let Some(rx) = &self.auth_rx {
             match rx.try_recv() {
-                Ok(Ok(_service)) => {
+                Ok(Ok(AuthOutcome::Pam(service))) => {
                     self.auth_rx = None;
                     self.failed_attempts = 0;
                     self.lockout_until = None;
+                    append_audit_event(
+                        &self.audit_path,
+                        "UNLOCK_PAM",
+                        &format!("service={service}"),
+                    );
+                    self.unlock_and_exit(conn);
+                    return;
+                }
+                Ok(Ok(AuthOutcome::Recovery { remaining })) => {
+                    self.auth_rx = None;
+                    self.failed_attempts = 0;
+                    self.lockout_until = None;
+                    append_audit_event(
+                        &self.audit_path,
+                        "UNLOCK_RECOVERY",
+                        &format!("remaining_codes={remaining}"),
+                    );
                     self.unlock_and_exit(conn);
                     return;
                 }
@@ -326,7 +389,7 @@ impl LatchApp {
             self.dirty = true;
         }
 
-        if self.last_battery_check.elapsed() >= Duration::from_secs(15) {
+        if !self.steel_mode && self.last_battery_check.elapsed() >= Duration::from_secs(15) {
             self.last_battery_check = Instant::now();
             let latest = read_battery_info();
             if latest != self.battery {
@@ -338,6 +401,7 @@ impl LatchApp {
         if let Some((started, total)) = self.dev_timeout {
             if started.elapsed() >= total {
                 eprintln!("Gelistirme zaman asimi doldu; kilit guvenli sekilde aciliyor.");
+                append_audit_event(&self.audit_path, "UNLOCK_DEV", "dev_timeout");
                 self.unlock_and_exit(conn);
             } else {
                 self.dirty = true;
@@ -351,6 +415,7 @@ impl LatchApp {
         }
         let mut candidate = std::mem::take(&mut self.password);
         let service = self.config.general.pam_service.clone();
+        let recovery_path = default_recovery_path();
         let (tx, rx) = mpsc::channel();
 
         self.auth_rx = Some(rx);
@@ -359,8 +424,18 @@ impl LatchApp {
         self.dirty = true;
 
         thread::spawn(move || {
-            let result =
-                authenticate_current_user(&mut candidate, &service).map_err(|e| e.to_string());
+            if looks_like_recovery_code(&candidate)
+                && let Ok(Some(remaining)) =
+                    verify_and_consume_recovery_code(&candidate, &recovery_path)
+            {
+                candidate.zeroize();
+                let _ = tx.send(Ok(AuthOutcome::Recovery { remaining }));
+                return;
+            }
+
+            let result = authenticate_current_user(&mut candidate, &service)
+                .map(AuthOutcome::Pam)
+                .map_err(|e| e.to_string());
             let _ = tx.send(result);
         });
     }
@@ -394,34 +469,50 @@ impl LatchApp {
                 continue;
             }
 
-            let needs_backdrop = entry
-                .backdrop
-                .as_ref()
-                .is_none_or(|b| b.width() != entry.width || b.height() != entry.height);
-            if needs_backdrop {
-                entry.backdrop =
-                    self.assets
-                        .build_backdrop(entry.width, entry.height, &self.config.theme);
-            }
+            let pixmap = if self.steel_mode || self.assets.is_none() {
+                let view = SteelFrameView {
+                    width: entry.width,
+                    height: entry.height,
+                    username: &self.username,
+                    dot_count,
+                    state: self.visual_state,
+                    caps_lock: self.modifiers.caps_lock,
+                    status_override: status_override.as_deref(),
+                    dev_timeout_ratio: ratio,
+                };
+                render_steel_frame(&view)
+            } else if let Some(assets) = &self.assets {
+                let needs_backdrop = entry
+                    .backdrop
+                    .as_ref()
+                    .is_none_or(|b| b.width() != entry.width || b.height() != entry.height);
+                if needs_backdrop {
+                    entry.backdrop =
+                        assets.build_backdrop(entry.width, entry.height, &self.config.theme);
+                }
 
-            let Some(backdrop) = entry.backdrop.as_ref() else {
-                continue;
+                let Some(backdrop) = entry.backdrop.as_ref() else {
+                    continue;
+                };
+
+                let view = FrameView {
+                    backdrop,
+                    theme: &self.config.theme,
+                    username: &self.username,
+                    dot_count,
+                    state: self.visual_state,
+                    caps_lock: self.modifiers.caps_lock,
+                    battery: self.battery,
+                    dev_timeout_ratio: ratio,
+                    grace_ratio,
+                    status_override: status_override.as_deref(),
+                };
+                render_lock_frame(assets, &view)
+            } else {
+                None
             };
 
-            let view = FrameView {
-                backdrop,
-                theme: &self.config.theme,
-                username: &self.username,
-                dot_count,
-                state: self.visual_state,
-                caps_lock: self.modifiers.caps_lock,
-                battery: self.battery,
-                dev_timeout_ratio: ratio,
-                grace_ratio,
-                status_override: status_override.as_deref(),
-            };
-
-            let Some(pixmap) = render_lock_frame(&self.assets, &view) else {
+            let Some(pixmap) = pixmap else {
                 continue;
             };
 
@@ -531,8 +622,10 @@ impl OutputHandler for LatchApp {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _output: wl_output::WlOutput,
+        output: wl_output::WlOutput,
     ) {
+        self.surfaces.retain(|s| s.output != output);
+        self.dirty = true;
     }
 }
 
@@ -617,6 +710,7 @@ impl PointerHandler for LatchApp {
                     if let Some((ax, ay)) = self.pointer_anchor {
                         let dist = (event.position.0 - ax).hypot(event.position.1 - ay);
                         if dist >= 14.0 {
+                            append_audit_event(&self.audit_path, "UNLOCK_GRACE", "pointer_motion");
                             self.unlock_and_exit(conn);
                             return;
                         }
@@ -626,6 +720,7 @@ impl PointerHandler for LatchApp {
                 }
                 PointerEventKind::Press { .. } => {
                     if self.can_grace_unlock(250) {
+                        append_audit_event(&self.audit_path, "UNLOCK_GRACE", "pointer_click");
                         self.unlock_and_exit(conn);
                         return;
                     }
@@ -668,6 +763,7 @@ impl KeyboardHandler for LatchApp {
         event: KeyEvent,
     ) {
         if self.can_grace_unlock(250) {
+            append_audit_event(&self.audit_path, "UNLOCK_GRACE", "key_press");
             self.unlock_and_exit(conn);
             return;
         }
