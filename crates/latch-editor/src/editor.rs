@@ -207,7 +207,7 @@ impl PretestModal {
     }
 }
 
-const ITEM_COUNT: usize = 11;
+const ITEM_COUNT: usize = 13;
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 
@@ -275,7 +275,7 @@ pub fn run_editor(initial_config: LatchConfig) -> Result<EditorOutcome, String> 
     let window = xdg_shell.create_window(wl_surface, WindowDecorations::RequestServer, &qh);
     window.set_title("Latch Editör");
     window.set_app_id("latch-editor");
-    window.set_min_size(Some((820, 560)));
+    window.set_min_size(Some((840, 600)));
     window.commit();
 
     let mut app = EditorApp {
@@ -290,7 +290,7 @@ pub fn run_editor(initial_config: LatchConfig) -> Result<EditorOutcome, String> 
         pointer: None,
         modifiers: Modifiers::default(),
         width: 1020,
-        height: 660,
+        height: 690,
         configured: false,
         config: initial_config,
         assets,
@@ -555,6 +555,13 @@ impl EditorApp {
                 self.config.timeouts.lock_before_sleep = !self.config.timeouts.lock_before_sleep;
             }
             10 => {
+                self.config.security.auth_mode = self.config.security.auth_mode.step(delta);
+            }
+            11 => {
+                let cur = self.config.security.max_failed_attempts as i64;
+                self.config.security.max_failed_attempts = (cur + delta as i64).clamp(2, 10) as u32;
+            }
+            12 => {
                 self.preview_mode = self.preview_mode.step(delta);
             }
             _ => {}
@@ -628,7 +635,18 @@ impl EditorApp {
                     "Kapalı".into()
                 },
             ),
-            10 => ("Önizleme", self.preview_mode.label().to_owned()),
+            10 => (
+                "Doğrulama",
+                self.config.security.auth_mode.label().to_owned(),
+            ),
+            11 => (
+                "Hata Limiti",
+                format!(
+                    "{} / {} sn",
+                    self.config.security.max_failed_attempts, self.config.security.lockout_seconds
+                ),
+            ),
+            12 => ("Önizleme", self.preview_mode.label().to_owned()),
             _ => ("", String::new()),
         }
     }

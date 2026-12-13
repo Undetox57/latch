@@ -46,8 +46,8 @@
 
 ## S — Güvenlik Etkileşimi, Savunma ve Sosyal Katman (S1–S5)
 - [ ] **S1** — Canlı Gözetleme Penceresi
-- [ ] **S2** — Yem / Panik PIN (Duress PIN)
-- [ ] **S3** — Özelleştirilebilir Yanlış Deneme Cezası *(temel sayaç + 15 sn lockout v0.4.0'da; özel ceza/glitch/kamera eklenecek)*
+- [x] **S2** — Yem / Panik PIN (Duress PIN)
+- [x] **S3** — Özelleştirilebilir Yanlış Deneme Cezası (özel limit, katlanan bekleme süresi, `on_auth_fail` / `on_lockout` kancaları)
 - [ ] **S4** — "Kapıya Not Bırak" (tek yönlü Post-it widget'ı)
 - [ ] **S5** — Yakınlık / Cihaz Tabanlı (Bluetooth) Otomatik Kilitleme
 
@@ -63,7 +63,7 @@
 
 ## P — Arka Plan Servisleri ve Otomasyon (P1–P4)
 - [ ] **P1** — Canlı Servis Anahtarları (Tailscale / VPN / yerel servis LED kontrolü)
-- [ ] **P2** — Kilit / Açılış Olay Tetikleyicileri (yaşam döngüsü kancaları)
+- [x] **P2** — Kilit / Açılış Olay Tetikleyicileri (yaşam döngüsü kancaları)
 - [ ] **P3** — Beyaz Listeli Mini Komut Paleti
 - [ ] **P4** — Oturum Öncesi Başlatıcı Köprüsü
 
@@ -97,10 +97,10 @@
 - [ ] **L2** — Sıfır Yüklü Sistem Veri Köprüsü (D-Bus / Niri IPC)
 - [ ] **L3** — `greetd` Entegrasyonu
 - [ ] **L4** — `latchctl` & Niri Entegrasyonu
-- [ ] **L5** — Ekran Tak-Çıkar (Hotplug) Güvenlik Zırhı
+- [x] **L5** — Ekran Tak-Çıkar (Hotplug) Güvenlik Zırhı
 
 ## T — Teknik Altyapı Zırhları (T1–T4)
-- [ ] **T1** — İzole Doğrulama Süreci (PAM + Latch Vault hibrit kasa)
+- [x] **T1** — İzole Doğrulama Süreci (PAM + Latch Vault hibrit kasa)
 - [x] **T2** — Derleme Zamanı Modül Diyeti (Cargo feature flag'leri)
 - [ ] **T3** — Başlangıç Gecikmesini Yok Eden Önbellek
 - [ ] **T4** — Canlı Teşhis Aracı

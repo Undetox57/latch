@@ -9,12 +9,17 @@ use latch_core::pretest::{
     verify_pretest_state,
 };
 use latch_core::recovery::{default_recovery_path, generate_recovery_codes, recovery_stats};
+use latch_core::vault::{
+    clear_duress_pin, clear_vault_password, default_vault_path, set_duress_pin, set_vault_password,
+    vault_status,
+};
 use latch_core::{LatchConfig, load_config, load_config_with_migration, resolve_sibling_binary};
 use latch_platform::ipc::{notify_waybar, send_daemon_command};
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
+use zeroize::Zeroize;
 
 #[derive(Parser)]
 #[command(
@@ -36,6 +41,20 @@ enum RecoveryAction {
 }
 
 #[derive(Subcommand)]
+enum VaultAction {
+    /// Bagimsiz Latch Vault parolasi ve Yem/Panik PIN durumunu gosterir
+    Status,
+    /// Bagimsiz Latch Vault parolasini belirler (T1)
+    SetPassword,
+    /// Bagimsiz Latch Vault parolasini siler
+    ClearPassword,
+    /// Sessiz Yem / Panik PIN belirler (S2)
+    SetDuress,
+    /// Yem / Panik PIN kaydini siler
+    ClearDuress,
+}
+
+#[derive(Subcommand)]
 enum Commands {
     /// Varsayilan Soft-Edge yapilandirmasini yazdirir veya dosyaya yazar
     InitConfig {
@@ -47,7 +66,7 @@ enum Commands {
         #[arg(short, long)]
         config: Option<PathBuf>,
     },
-    /// Aktif yapilandirma, PAM servisi, on-test, kurtarma ve daemon durumunu gosterir
+    /// Aktif yapilandirma, PAM/Vault, on-test, kurtarma ve daemon durumunu gosterir
     Status {
         #[arg(short, long)]
         config: Option<PathBuf>,
@@ -61,6 +80,11 @@ enum Commands {
     Recovery {
         #[command(subcommand)]
         action: RecoveryAction,
+    },
+    /// Bagimsiz Latch Vault kasasini ve Yem/Panik PIN'i yonetir (T1, S2)
+    Vault {
+        #[command(subcommand)]
+        action: VaultAction,
     },
     /// Kilit ve guvenlik olay gunlugunu goruntuler (E2)
     Log {
@@ -77,16 +101,12 @@ enum Commands {
     Lock {
         #[arg(short, long)]
         config: Option<PathBuf>,
-        /// Gelistirme guvenlik sayaci: belirtilen saniye sonunda kilidi otomatik acar
         #[arg(long)]
         dev_timeout: Option<u64>,
-        /// Kilitlendikten sonraki ilk N saniyede hareket/tusla sifresiz acilma suresi
         #[arg(long, default_value_t = 0)]
         grace: u64,
-        /// Dogrudan K1 Degistirilemez Celik Cekirdek modunda kilitle
         #[arg(long)]
         steel: bool,
-        /// K4 watchdog cokme kurtarma testini tetikler
         #[arg(long, hide = true)]
         simulate_crash: bool,
     },
@@ -192,6 +212,7 @@ fn main() -> ExitCode {
             let fp = config_fingerprint(&cfg);
             let state_path = default_state_path();
             let recovery_path = default_recovery_path();
+            let vault_path = default_vault_path();
             let audit_path = default_audit_path();
 
             println!("Surum        : v{}", env!("CARGO_PKG_VERSION"));
@@ -210,7 +231,24 @@ fn main() -> ExitCode {
                 }
             );
             println!("Kullanici    : {user}");
-            println!("PAM Servisi  : {service}");
+            println!(
+                "Dogrulama    : {} (PAM servisi: {service}, izole alt surec: T1)",
+                cfg.security.auth_mode.label()
+            );
+            println!(
+                "Hata Cezasi  : {} deneme / {} sn{}",
+                cfg.security.max_failed_attempts,
+                cfg.security.lockout_seconds,
+                if cfg.security.progressive_backoff {
+                    " (katlanarak artar)"
+                } else {
+                    ""
+                }
+            );
+            println!(
+                "Olay Kancasi : {} aktif kanca (P2)",
+                cfg.hooks.active_count()
+            );
             println!("Parmak Izi   : {fp}");
             match verify_pretest_state(&cfg, &state_path) {
                 PretestStatus::NotRequired => println!("On-Test      : Devre disi"),
@@ -221,6 +259,15 @@ fn main() -> ExitCode {
                 PretestStatus::Required(reason) => {
                     println!("On-Test      : GEREKLI ({reason})");
                 }
+            }
+            match vault_status(&vault_path) {
+                Ok(v) => println!(
+                    "Vault / Panik: kasa={}, panik PIN={} ({})",
+                    if v.has_master { "tanimli" } else { "yok" },
+                    if v.has_duress { "tanimli" } else { "yok" },
+                    vault_path.display()
+                ),
+                Err(err) => println!("Vault / Panik: HATA ({err})"),
             }
             match recovery_stats(&recovery_path) {
                 Ok(Some(stats)) => println!(
@@ -301,6 +348,7 @@ fn main() -> ExitCode {
                 },
             }
         }
+        Commands::Vault { action } => handle_vault_action(action),
         Commands::Log { lines } => {
             let path = default_audit_path();
             match read_recent_audit_events(&path, lines) {
@@ -465,6 +513,125 @@ fn main() -> ExitCode {
             println!("{{\"text\":\"{text}\",\"tooltip\":\"{tooltip}\",\"class\":\"{class}\"}}");
             ExitCode::SUCCESS
         }
+    }
+}
+
+fn handle_vault_action(action: VaultAction) -> ExitCode {
+    let path = default_vault_path();
+    match action {
+        VaultAction::Status => match vault_status(&path) {
+            Ok(st) => {
+                println!("Vault dosyasi : {}", path.display());
+                println!(
+                    "Vault parolasi: {}",
+                    if st.has_master { "TANIMLI" } else { "Yok" }
+                );
+                println!(
+                    "Yem/Panik PIN : {}",
+                    if st.has_duress { "TANIMLI" } else { "Yok" }
+                );
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::FAILURE
+            }
+        },
+        VaultAction::SetPassword => {
+            let mut p1 = match read_password_hidden("Yeni Latch Vault parolasi: ") {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("Okuma hatasi: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let mut p2 = match read_password_hidden("Tekrar girin: ") {
+                Ok(v) => v,
+                Err(err) => {
+                    p1.zeroize();
+                    eprintln!("Okuma hatasi: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if p1 != p2 {
+                p1.zeroize();
+                p2.zeroize();
+                eprintln!("Parolalar eslesmedi.");
+                return ExitCode::FAILURE;
+            }
+            p2.zeroize();
+            match set_vault_password(&mut p1, &path) {
+                Ok(()) => {
+                    append_audit_event(&default_audit_path(), "VAULT_SET", "master_updated");
+                    println!("Latch Vault parolasi kaydedildi -> {}", path.display());
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("{err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        VaultAction::ClearPassword => match clear_vault_password(&path) {
+            Ok(()) => {
+                append_audit_event(&default_audit_path(), "VAULT_CLEAR", "master_removed");
+                println!("Latch Vault parolasi kaldirildi.");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::FAILURE
+            }
+        },
+        VaultAction::SetDuress => {
+            let mut p1 = match read_password_hidden("Yeni Yem/Panik PIN (S2): ") {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("Okuma hatasi: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let mut p2 = match read_password_hidden("Tekrar girin: ") {
+                Ok(v) => v,
+                Err(err) => {
+                    p1.zeroize();
+                    eprintln!("Okuma hatasi: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if p1 != p2 {
+                p1.zeroize();
+                p2.zeroize();
+                eprintln!("PIN degerleri eslesmedi.");
+                return ExitCode::FAILURE;
+            }
+            p2.zeroize();
+            match set_duress_pin(&mut p1, &path) {
+                Ok(()) => {
+                    append_audit_event(&default_audit_path(), "DURESS_SET", "duress_updated");
+                    println!("Yem/Panik PIN kaydedildi -> {}", path.display());
+                    println!(
+                        "Ipucu: ~/.config/latch/config.toml icinde [hooks] on_duress komutunu tanimlayabilirsiniz."
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("{err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        VaultAction::ClearDuress => match clear_duress_pin(&path) {
+            Ok(()) => {
+                append_audit_event(&default_audit_path(), "DURESS_CLEAR", "duress_removed");
+                println!("Yem/Panik PIN kaldirildi.");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::FAILURE
+            }
+        },
     }
 }
 

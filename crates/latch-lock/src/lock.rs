@@ -1,10 +1,9 @@
+use crate::auth_worker::{AuthOutcome, authenticate_isolated};
 use latch_core::LatchConfig;
 use latch_core::audit::{append_audit_event, default_audit_path};
-use latch_core::auth::{authenticate_current_user, current_username};
-use latch_core::recovery::{
-    default_recovery_path, looks_like_recovery_code, verify_and_consume_recovery_code,
-};
+use latch_core::auth::current_username;
 use latch_platform::battery::{BatteryInfo, read_battery_info};
+use latch_platform::hooks::spawn_hook;
 use latch_platform::render::{
     FrameView, RenderAssets, SteelFrameView, VisualState, current_minute_key, render_lock_frame,
     render_steel_frame,
@@ -38,18 +37,10 @@ use std::time::{Duration, Instant};
 use tiny_skia::Pixmap;
 use zeroize::Zeroize;
 
-const MAX_FAILED_ATTEMPTS: u32 = 5;
-const LOCKOUT_SECS: u64 = 15;
-
 pub struct LockOptions {
     pub dev_timeout_secs: Option<u64>,
     pub grace_secs: u64,
     pub steel_mode: bool,
-}
-
-enum AuthOutcome {
-    Pam(String),
-    Recovery { remaining: usize },
 }
 
 struct SurfaceEntry {
@@ -84,6 +75,7 @@ struct LatchApp {
     visual_state: VisualState,
     error_until: Option<Instant>,
     failed_attempts: u32,
+    lockout_wave: u32,
     lockout_until: Option<Instant>,
     last_lockout_sec: u64,
     auth_rx: Option<Receiver<Result<AuthOutcome, String>>>,
@@ -139,6 +131,7 @@ pub fn run_lock(config: LatchConfig, options: LockOptions) -> Result<(), String>
         visual_state: VisualState::Idle,
         error_until: None,
         failed_attempts: 0,
+        lockout_wave: 0,
         lockout_until: None,
         last_lockout_sec: 0,
         auth_rx: None,
@@ -164,15 +157,20 @@ pub fn run_lock(config: LatchConfig, options: LockOptions) -> Result<(), String>
         .map_err(|err| format!("ext-session-lock-v1 desteklenmiyor veya kilit alinamadi: {err}"))?;
     app.session_lock = Some(lock);
 
-    append_audit_event(
-        &app.audit_path,
+    app.audit(
         if options.steel_mode {
             "LOCK_STEEL"
         } else {
             "LOCK_START"
         },
-        &format!("user={} grace={}s", app.username, options.grace_secs),
+        &format!(
+            "user={} mode={} grace={}s",
+            app.username,
+            app.config.security.auth_mode.as_str(),
+            options.grace_secs
+        ),
     );
+    app.fire_hook(app.config.hooks.on_lock.clone(), &[("LATCH_EVENT", "lock")]);
 
     let outputs: Vec<wl_output::WlOutput> = app.output_state.outputs().collect();
     for output in outputs {
@@ -224,12 +222,28 @@ pub fn run_lock(config: LatchConfig, options: LockOptions) -> Result<(), String>
 }
 
 impl LatchApp {
-    fn attach_output(&mut self, qh: &QueueHandle<Self>, output: &wl_output::WlOutput) {
-        let Some(lock) = &self.session_lock else {
+    fn audit(&self, event: &str, detail: &str) {
+        if self.config.security.audit_enabled {
+            append_audit_event(&self.audit_path, event, detail);
+        }
+    }
+
+    fn fire_hook(&self, command: Option<String>, extra_envs: &[(&str, &str)]) {
+        if self.steel_mode {
             return;
+        }
+        let mut envs: Vec<(&str, &str)> = Vec::with_capacity(extra_envs.len() + 1);
+        envs.push(("LATCH_USER", &self.username));
+        envs.extend_from_slice(extra_envs);
+        spawn_hook(command.as_deref(), &envs);
+    }
+
+    fn attach_output(&mut self, qh: &QueueHandle<Self>, output: &wl_output::WlOutput) -> bool {
+        let Some(lock) = &self.session_lock else {
+            return false;
         };
         if self.surfaces.iter().any(|s| s.output == *output) {
-            return;
+            return false;
         }
         let wl_surface = self.compositor_state.create_surface(qh);
         let lock_surface = lock.create_lock_surface(wl_surface, output, qh);
@@ -241,13 +255,20 @@ impl LatchApp {
             configured: false,
             backdrop: None,
         });
+        true
     }
 
-    fn unlock_and_exit(&mut self, conn: &Connection) {
+    fn unlock_and_exit(&mut self, conn: &Connection, trigger_unlock_hook: bool) {
         self.password.zeroize();
         if let Some(lock) = self.session_lock.take() {
             lock.unlock();
             let _ = conn.roundtrip();
+        }
+        if trigger_unlock_hook {
+            self.fire_hook(
+                self.config.hooks.on_unlock.clone(),
+                &[("LATCH_EVENT", "unlock")],
+            );
         }
         self.should_exit = true;
     }
@@ -288,23 +309,49 @@ impl LatchApp {
 
     fn record_auth_failure(&mut self) {
         self.password.zeroize();
+        let max_attempts = self.config.security.max_failed_attempts.max(1);
         self.failed_attempts = self.failed_attempts.saturating_add(1);
         self.visual_state = VisualState::Error;
 
-        append_audit_event(
-            &self.audit_path,
-            "AUTH_FAIL",
-            &format!("attempt={}/{MAX_FAILED_ATTEMPTS}", self.failed_attempts),
+        let attempt_str = self.failed_attempts.to_string();
+        let max_str = max_attempts.to_string();
+        self.audit("AUTH_FAIL", &format!("attempt={attempt_str}/{max_str}"));
+        self.fire_hook(
+            self.config.hooks.on_auth_fail.clone(),
+            &[
+                ("LATCH_EVENT", "auth_fail"),
+                ("LATCH_ATTEMPT", &attempt_str),
+                ("LATCH_MAX_ATTEMPTS", &max_str),
+            ],
         );
 
-        if self.failed_attempts >= MAX_FAILED_ATTEMPTS {
+        if self.failed_attempts >= max_attempts {
+            let mult = if self.config.security.progressive_backoff {
+                1_u64.checked_shl(self.lockout_wave.min(3)).unwrap_or(8)
+            } else {
+                1
+            };
+            let duration_secs = self
+                .config
+                .security
+                .lockout_seconds
+                .saturating_mul(mult)
+                .min(600);
+            self.lockout_wave = self.lockout_wave.saturating_add(1);
             self.error_until = None;
-            self.lockout_until = Some(Instant::now() + Duration::from_secs(LOCKOUT_SECS));
-            self.last_lockout_sec = LOCKOUT_SECS;
-            append_audit_event(
-                &self.audit_path,
-                "LOCKOUT",
-                &format!("duration={LOCKOUT_SECS}s"),
+            self.lockout_until = Some(Instant::now() + Duration::from_secs(duration_secs));
+            self.last_lockout_sec = duration_secs;
+
+            let dur_str = duration_secs.to_string();
+            let wave_str = self.lockout_wave.to_string();
+            self.audit("LOCKOUT", &format!("duration={dur_str}s wave={wave_str}"));
+            self.fire_hook(
+                self.config.hooks.on_lockout.clone(),
+                &[
+                    ("LATCH_EVENT", "lockout"),
+                    ("LATCH_LOCKOUT_SECS", &dur_str),
+                    ("LATCH_WAVE", &wave_str),
+                ],
             );
         } else {
             self.error_until = Some(Instant::now() + Duration::from_secs(2));
@@ -318,25 +365,41 @@ impl LatchApp {
                 Ok(Ok(AuthOutcome::Pam(service))) => {
                     self.auth_rx = None;
                     self.failed_attempts = 0;
+                    self.lockout_wave = 0;
                     self.lockout_until = None;
-                    append_audit_event(
-                        &self.audit_path,
-                        "UNLOCK_PAM",
-                        &format!("service={service}"),
-                    );
-                    self.unlock_and_exit(conn);
+                    self.audit("UNLOCK_PAM", &format!("service={service}"));
+                    self.unlock_and_exit(conn, true);
+                    return;
+                }
+                Ok(Ok(AuthOutcome::Vault)) => {
+                    self.auth_rx = None;
+                    self.failed_attempts = 0;
+                    self.lockout_wave = 0;
+                    self.lockout_until = None;
+                    self.audit("UNLOCK_VAULT", "vault_master");
+                    self.unlock_and_exit(conn, true);
                     return;
                 }
                 Ok(Ok(AuthOutcome::Recovery { remaining })) => {
                     self.auth_rx = None;
                     self.failed_attempts = 0;
+                    self.lockout_wave = 0;
                     self.lockout_until = None;
-                    append_audit_event(
-                        &self.audit_path,
-                        "UNLOCK_RECOVERY",
-                        &format!("remaining_codes={remaining}"),
+                    self.audit("UNLOCK_RECOVERY", &format!("remaining_codes={remaining}"));
+                    self.unlock_and_exit(conn, true);
+                    return;
+                }
+                Ok(Ok(AuthOutcome::Duress)) => {
+                    self.auth_rx = None;
+                    self.failed_attempts = 0;
+                    self.lockout_wave = 0;
+                    self.lockout_until = None;
+                    self.audit("DURESS_UNLOCK", &format!("user={}", self.username));
+                    self.fire_hook(
+                        self.config.hooks.on_duress.clone(),
+                        &[("LATCH_EVENT", "duress")],
                     );
-                    self.unlock_and_exit(conn);
+                    self.unlock_and_exit(conn, false);
                     return;
                 }
                 Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
@@ -401,8 +464,8 @@ impl LatchApp {
         if let Some((started, total)) = self.dev_timeout {
             if started.elapsed() >= total {
                 eprintln!("Gelistirme zaman asimi doldu; kilit guvenli sekilde aciliyor.");
-                append_audit_event(&self.audit_path, "UNLOCK_DEV", "dev_timeout");
-                self.unlock_and_exit(conn);
+                self.audit("UNLOCK_DEV", "dev_timeout");
+                self.unlock_and_exit(conn, true);
             } else {
                 self.dirty = true;
             }
@@ -415,7 +478,8 @@ impl LatchApp {
         }
         let mut candidate = std::mem::take(&mut self.password);
         let service = self.config.general.pam_service.clone();
-        let recovery_path = default_recovery_path();
+        let auth_mode = self.config.security.auth_mode;
+        let allow_duress = !self.steel_mode;
         let (tx, rx) = mpsc::channel();
 
         self.auth_rx = Some(rx);
@@ -424,23 +488,13 @@ impl LatchApp {
         self.dirty = true;
 
         thread::spawn(move || {
-            if looks_like_recovery_code(&candidate)
-                && let Ok(Some(remaining)) =
-                    verify_and_consume_recovery_code(&candidate, &recovery_path)
-            {
-                candidate.zeroize();
-                let _ = tx.send(Ok(AuthOutcome::Recovery { remaining }));
-                return;
-            }
-
-            let result = authenticate_current_user(&mut candidate, &service)
-                .map(AuthOutcome::Pam)
-                .map_err(|e| e.to_string());
+            let result = authenticate_isolated(&mut candidate, &service, auth_mode, allow_duress);
             let _ = tx.send(result);
         });
     }
 
     fn build_status_override(&self) -> Option<String> {
+        let max_attempts = self.config.security.max_failed_attempts.max(1);
         if let Some(until) = self.lockout_until {
             let rem = until.saturating_duration_since(Instant::now());
             let sec = (rem.as_secs() + u64::from(rem.subsec_nanos() > 0)).max(1);
@@ -448,7 +502,7 @@ impl LatchApp {
         }
         if self.visual_state == VisualState::Error && self.failed_attempts > 0 {
             return Some(format!(
-                "Parola hatalı ({}/{MAX_FAILED_ATTEMPTS})",
+                "Parola hatalı ({}/{max_attempts})",
                 self.failed_attempts
             ));
         }
@@ -604,8 +658,12 @@ impl OutputHandler for LatchApp {
         qh: &QueueHandle<Self>,
         output: wl_output::WlOutput,
     ) {
-        if self.session_lock.is_some() {
-            self.attach_output(qh, &output);
+        if self.session_lock.is_some() && self.attach_output(qh, &output) {
+            self.audit(
+                "OUTPUT_ADDED",
+                &format!("active_outputs={}", self.surfaces.len()),
+            );
+            self.dirty = true;
         }
     }
 
@@ -624,7 +682,14 @@ impl OutputHandler for LatchApp {
         _qh: &QueueHandle<Self>,
         output: wl_output::WlOutput,
     ) {
+        let before = self.surfaces.len();
         self.surfaces.retain(|s| s.output != output);
+        if self.surfaces.len() != before {
+            self.audit(
+                "OUTPUT_REMOVED",
+                &format!("active_outputs={}", self.surfaces.len()),
+            );
+        }
         self.dirty = true;
     }
 }
@@ -710,8 +775,8 @@ impl PointerHandler for LatchApp {
                     if let Some((ax, ay)) = self.pointer_anchor {
                         let dist = (event.position.0 - ax).hypot(event.position.1 - ay);
                         if dist >= 14.0 {
-                            append_audit_event(&self.audit_path, "UNLOCK_GRACE", "pointer_motion");
-                            self.unlock_and_exit(conn);
+                            self.audit("UNLOCK_GRACE", "pointer_motion");
+                            self.unlock_and_exit(conn, true);
                             return;
                         }
                     } else {
@@ -720,8 +785,8 @@ impl PointerHandler for LatchApp {
                 }
                 PointerEventKind::Press { .. } => {
                     if self.can_grace_unlock(250) {
-                        append_audit_event(&self.audit_path, "UNLOCK_GRACE", "pointer_click");
-                        self.unlock_and_exit(conn);
+                        self.audit("UNLOCK_GRACE", "pointer_click");
+                        self.unlock_and_exit(conn, true);
                         return;
                     }
                 }
@@ -763,8 +828,8 @@ impl KeyboardHandler for LatchApp {
         event: KeyEvent,
     ) {
         if self.can_grace_unlock(250) {
-            append_audit_event(&self.audit_path, "UNLOCK_GRACE", "key_press");
-            self.unlock_and_exit(conn);
+            self.audit("UNLOCK_GRACE", "key_press");
+            self.unlock_and_exit(conn, true);
             return;
         }
 

@@ -1,8 +1,9 @@
+mod auth_worker;
 mod lock;
 
 use clap::Parser;
+use latch_core::load_config;
 use latch_core::pretest::{PretestStatus, default_state_path, verify_pretest_state};
-use latch_core::{LatchConfig, load_config};
 use lock::LockOptions;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -28,10 +29,25 @@ struct Cli {
     /// K4 watchdog dogrulamasi icin kontrollu cokme simule eder
     #[arg(long, hide = true)]
     simulate_crash: bool,
+    /// T1: Izole dogrulama alt sureci modu
+    #[arg(long, hide = true)]
+    auth_worker: bool,
+    #[arg(long, hide = true)]
+    pam_service: Option<String>,
+    #[arg(long, hide = true)]
+    auth_mode: Option<String>,
+    #[arg(long, hide = true)]
+    no_duress: bool,
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+
+    if cli.auth_worker {
+        let svc = cli.pam_service.as_deref().unwrap_or("latch");
+        let mode = cli.auth_mode.as_deref().unwrap_or("pam");
+        return auth_worker::run_worker(svc, mode, !cli.no_duress);
+    }
 
     if cli.simulate_crash {
         eprintln!("[latch-lock] Kontrollu cokme simule ediliyor (exit=42).");

@@ -18,4 +18,5 @@ latch-platform = { path = "../latch-platform", default-features = false, feature
 clap.workspace = true
 toml.workspace = true
 libc.workspace = true
+zeroize.workspace = true
 smithay-client-toolkit.workspace = true

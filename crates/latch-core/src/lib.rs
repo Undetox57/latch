@@ -1,16 +1,60 @@
 pub mod audit;
 pub mod auth;
+pub mod crypto;
 pub mod pretest;
 pub mod recovery;
+pub mod vault;
 
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 fn default_schema_version() -> u32 {
     SCHEMA_VERSION
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AuthMode {
+    #[default]
+    Pam,
+    Vault,
+    Hybrid,
+}
+
+impl AuthMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pam => "pam",
+            Self::Vault => "vault",
+            Self::Hybrid => "hybrid",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pam => "PAM",
+            Self::Vault => "Vault",
+            Self::Hybrid => "Hibrit",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "vault" => Self::Vault,
+            "hybrid" => Self::Hybrid,
+            _ => Self::Pam,
+        }
+    }
+
+    pub fn step(self, delta: isize) -> Self {
+        const ALL: [AuthMode; 3] = [AuthMode::Pam, AuthMode::Vault, AuthMode::Hybrid];
+        let idx = ALL.iter().position(|&m| m == self).unwrap_or(0);
+        let next = (idx as isize + delta).rem_euclid(ALL.len() as isize) as usize;
+        ALL[next]
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -20,6 +64,8 @@ pub struct LatchConfig {
     pub schema_version: u32,
     pub general: GeneralConfig,
     pub timeouts: TimeoutConfig,
+    pub security: SecurityConfig,
+    pub hooks: HooksConfig,
     pub theme: ThemeConfig,
 }
 
@@ -29,6 +75,8 @@ impl Default for LatchConfig {
             schema_version: SCHEMA_VERSION,
             general: GeneralConfig::default(),
             timeouts: TimeoutConfig::default(),
+            security: SecurityConfig::default(),
+            hooks: HooksConfig::default(),
             theme: ThemeConfig::default(),
         }
     }
@@ -49,6 +97,41 @@ pub struct TimeoutConfig {
     pub dpms_off_seconds: u64,
     pub grace_seconds: u64,
     pub lock_before_sleep: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecurityConfig {
+    pub auth_mode: AuthMode,
+    pub max_failed_attempts: u32,
+    pub lockout_seconds: u64,
+    pub progressive_backoff: bool,
+    pub audit_enabled: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HooksConfig {
+    pub on_lock: Option<String>,
+    pub on_unlock: Option<String>,
+    pub on_auth_fail: Option<String>,
+    pub on_lockout: Option<String>,
+    pub on_duress: Option<String>,
+}
+
+impl HooksConfig {
+    pub fn active_count(&self) -> usize {
+        [
+            &self.on_lock,
+            &self.on_unlock,
+            &self.on_auth_fail,
+            &self.on_lockout,
+            &self.on_duress,
+        ]
+        .into_iter()
+        .filter(|h| h.as_deref().is_some_and(|s| !s.trim().is_empty()))
+        .count()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,6 +168,18 @@ impl Default for TimeoutConfig {
             dpms_off_seconds: 420,
             grace_seconds: 5,
             lock_before_sleep: true,
+        }
+    }
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            auth_mode: AuthMode::Pam,
+            max_failed_attempts: 5,
+            lockout_seconds: 15,
+            progressive_backoff: true,
+            audit_enabled: true,
         }
     }
 }
@@ -234,6 +329,12 @@ impl LatchConfig {
         if self.timeouts.grace_seconds > 60 {
             errors.push("timeouts.grace_seconds en fazla 60 olabilir".into());
         }
+        if !(1..=20).contains(&self.security.max_failed_attempts) {
+            errors.push("security.max_failed_attempts 1 ile 20 arasinda olmali".into());
+        }
+        if !(5..=300).contains(&self.security.lockout_seconds) {
+            errors.push("security.lockout_seconds 5 ile 300 arasinda olmali".into());
+        }
         for (name, hex) in [
             ("background", &self.theme.background),
             ("surface", &self.theme.surface),
@@ -277,8 +378,9 @@ mod tests {
     }
 
     #[test]
-    fn legacy_config_migrates_automatically() {
+    fn legacy_v1_config_migrates_to_v2() {
         let legacy = r#"
+schema_version = 1
 [timeouts]
 lock_seconds = 180
 dpms_off_seconds = 300
@@ -287,6 +389,8 @@ dpms_off_seconds = 300
         assert!(migrated);
         assert_eq!(cfg.schema_version, SCHEMA_VERSION);
         assert_eq!(cfg.timeouts.lock_seconds, 180);
+        assert_eq!(cfg.security.auth_mode, AuthMode::Pam);
+        assert_eq!(cfg.security.max_failed_attempts, 5);
         assert!(cfg.validate().is_ok());
     }
 
@@ -297,11 +401,14 @@ dpms_off_seconds = 300
     }
 
     #[test]
-    fn grace_seconds_limit_validated() {
+    fn security_limits_validated() {
         let mut cfg = LatchConfig::default();
-        cfg.timeouts.grace_seconds = 61;
+        cfg.security.max_failed_attempts = 0;
         assert!(cfg.validate().is_err());
-        cfg.timeouts.grace_seconds = 10;
+        cfg.security.max_failed_attempts = 5;
+        cfg.security.lockout_seconds = 2;
+        assert!(cfg.validate().is_err());
+        cfg.security.lockout_seconds = 30;
         assert!(cfg.validate().is_ok());
     }
 

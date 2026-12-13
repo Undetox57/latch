@@ -1,4 +1,5 @@
 pub mod battery;
+pub mod hooks;
 pub mod ipc;
 pub mod niri;
 
