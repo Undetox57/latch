@@ -106,7 +106,10 @@ pub fn resolve_pam_service(preferred: &str) -> String {
     preferred.to_owned()
 }
 
-pub fn authenticate_current_user(password: &mut String, preferred_service: &str) -> Result<String, AuthError> {
+pub fn authenticate_current_user(
+    password: &mut String,
+    preferred_service: &str,
+) -> Result<String, AuthError> {
     if password.is_empty() {
         return Err(AuthError::EmptyPassword);
     }
@@ -172,8 +175,8 @@ unsafe extern "C" fn conv_callback(
     }
 
     let count = num_msg as usize;
-    let responses = unsafe { libc::calloc(count, std::mem::size_of::<PamResponse>()) }
-        .cast::<PamResponse>();
+    let responses =
+        unsafe { libc::calloc(count, std::mem::size_of::<PamResponse>()) }.cast::<PamResponse>();
     if responses.is_null() {
         return PAM_CONV_ERR;
     }

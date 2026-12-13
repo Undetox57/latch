@@ -86,7 +86,10 @@ impl Default for ThemeConfig {
 }
 
 pub fn default_config_path() -> PathBuf {
-    if let Some(xdg_cfg) = std::env::var("XDG_CONFIG_HOME").ok().filter(|s| !s.is_empty()) {
+    if let Some(xdg_cfg) = std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+    {
         return PathBuf::from(xdg_cfg).join("latch/config.toml");
     }
     if let Ok(home) = std::env::var("HOME") {
@@ -149,7 +152,11 @@ impl LatchConfig {
             }
         }
 
-        if errors.is_empty() { Ok(()) } else { Err(errors) }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
     }
 }
 
@@ -162,7 +169,9 @@ fn is_valid_hex(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pretest::{PretestStatus, config_fingerprint, record_pretest_pass, verify_pretest_state};
+    use crate::pretest::{
+        PretestStatus, config_fingerprint, record_pretest_pass, verify_pretest_state,
+    };
 
     #[test]
     fn default_config_is_valid() {

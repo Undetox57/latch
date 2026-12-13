@@ -329,7 +329,11 @@ impl LatchApp {
                 continue;
             };
 
-            for (src, dst) in pixmap.data().chunks_exact(4).zip(canvas.chunks_exact_mut(4)) {
+            for (src, dst) in pixmap
+                .data()
+                .chunks_exact(4)
+                .zip(canvas.chunks_exact_mut(4))
+            {
                 dst[0] = src[2];
                 dst[1] = src[1];
                 dst[2] = src[0];
@@ -576,12 +580,7 @@ impl KeyboardHandler for LatchApp {
 }
 
 impl SessionLockHandler for LatchApp {
-    fn locked(
-        &mut self,
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-        _session_lock: SessionLock,
-    ) {
+    fn locked(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _session_lock: SessionLock) {
         self.dirty = true;
     }
 

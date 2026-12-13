@@ -234,9 +234,7 @@ pub fn render_lock_frame(assets: &RenderAssets, view: &FrameView<'_>) -> Option<
         VisualState::Error => danger,
     };
 
-    if let Some(card_path) =
-        rounded_rect(card_x, card_y, card_w, card_h, view.theme.radius_outer)
-    {
+    if let Some(card_path) = rounded_rect(card_x, card_y, card_w, card_h, view.theme.radius_outer) {
         fill_path(&mut pixmap, &card_path, surface);
         let card_border = if view.state == VisualState::Error {
             danger
@@ -276,9 +274,7 @@ pub fn render_lock_frame(assets: &RenderAssets, view: &FrameView<'_>) -> Option<
     let pill_x = card_x + 28.0;
     let pill_y = card_y + 98.0;
 
-    if let Some(pill_path) =
-        rounded_rect(pill_x, pill_y, pill_w, pill_h, view.theme.radius_inner)
-    {
+    if let Some(pill_path) = rounded_rect(pill_x, pill_y, pill_w, pill_h, view.theme.radius_inner) {
         fill_path(&mut pixmap, &pill_path, bg_pill);
         let pill_border = match view.state {
             VisualState::Error => danger,

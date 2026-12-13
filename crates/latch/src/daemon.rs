@@ -130,8 +130,12 @@ pub fn run_daemon(config: LatchConfig, options: DaemonOptions) -> Result<(), Str
         let _ = fs::remove_file(&socket_path);
     }
 
-    let listener = UnixListener::bind(&socket_path)
-        .map_err(|err| format!("IPC soketi olusturulamadi ({}): {err}", socket_path.display()))?;
+    let listener = UnixListener::bind(&socket_path).map_err(|err| {
+        format!(
+            "IPC soketi olusturulamadi ({}): {err}",
+            socket_path.display()
+        )
+    })?;
     listener
         .set_nonblocking(true)
         .map_err(|err| format!("IPC soketi non-blocking yapilamadi: {err}"))?;
@@ -336,12 +340,12 @@ impl DaemonApp {
             return;
         }
 
-        let lock_notif = self
-            .idle_notifier
-            .get_idle_notification(self.lock_ms, seat, qh, IdleKind::Lock);
-        let dpms_notif = self
-            .idle_notifier
-            .get_idle_notification(self.dpms_ms, seat, qh, IdleKind::DpmsOff);
+        let lock_notif =
+            self.idle_notifier
+                .get_idle_notification(self.lock_ms, seat, qh, IdleKind::Lock);
+        let dpms_notif =
+            self.idle_notifier
+                .get_idle_notification(self.dpms_ms, seat, qh, IdleKind::DpmsOff);
 
         self.seat_entries.push(SeatIdleEntry {
             seat_id,
@@ -403,7 +407,10 @@ impl DaemonApp {
             return;
         }
 
-        match Command::new("niri").args(["msg", "action", action]).status() {
+        match Command::new("niri")
+            .args(["msg", "action", action])
+            .status()
+        {
             Ok(status) if status.success() => {}
             Ok(status) => {
                 eprintln!("[latch-daemon] `niri msg action {action}` cikis kodu: {status}");

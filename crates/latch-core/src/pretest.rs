@@ -20,7 +20,10 @@ pub enum PretestStatus {
 }
 
 pub fn default_state_path() -> PathBuf {
-    if let Some(xdg_state) = std::env::var("XDG_STATE_HOME").ok().filter(|s| !s.is_empty()) {
+    if let Some(xdg_state) = std::env::var("XDG_STATE_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+    {
         return PathBuf::from(xdg_state).join("latch/pretest.toml");
     }
     if let Ok(home) = std::env::var("HOME") {

@@ -453,7 +453,8 @@ impl EditorApp {
 
     fn active_preset_index(&self) -> Option<usize> {
         PRESETS.iter().position(|p| {
-            p.background.eq_ignore_ascii_case(&self.config.theme.background)
+            p.background
+                .eq_ignore_ascii_case(&self.config.theme.background)
                 && p.surface.eq_ignore_ascii_case(&self.config.theme.surface)
                 && p.accent.eq_ignore_ascii_case(&self.config.theme.accent)
         })
@@ -497,8 +498,8 @@ impl EditorApp {
                 }
             }
             2 => {
-                let next = (self.config.theme.background_opacity + delta as f32 * 0.02)
-                    .clamp(0.50, 1.00);
+                let next =
+                    (self.config.theme.background_opacity + delta as f32 * 0.02).clamp(0.50, 1.00);
                 self.config.theme.background_opacity = (next * 100.0).round() / 100.0;
             }
             3 => {
@@ -569,7 +570,10 @@ impl EditorApp {
             ),
             3 => (
                 "Duvar Karartma",
-                format!("{}%", (self.config.theme.wallpaper_dim * 100.0).round() as u32),
+                format!(
+                    "{}%",
+                    (self.config.theme.wallpaper_dim * 100.0).round() as u32
+                ),
             ),
             4 => (
                 "Dış Köşe",
@@ -728,7 +732,10 @@ impl EditorApp {
             );
         }
 
-        for (idx, color) in [bg, surface, border, accent, danger].into_iter().enumerate() {
+        for (idx, color) in [bg, surface, border, accent, danger]
+            .into_iter()
+            .enumerate()
+        {
             let sx = sb_x + sb_w - 18.0 - (4 - idx) as f32 * 15.0;
             let sy = sb_y + 25.0;
             if let Some(swatch) = rounded_rect(sx - 5.0, sy - 5.0, 10.0, 10.0, 3.0) {
@@ -741,8 +748,8 @@ impl EditorApp {
         let footer_h = 84.0;
         let avail_h = (sb_h - 64.0 - footer_h).max(200.0);
         let row_gap = 5.0;
-        let row_h = ((avail_h - row_gap * (ITEM_COUNT as f32 - 1.0)) / ITEM_COUNT as f32)
-            .clamp(24.0, 38.0);
+        let row_h =
+            ((avail_h - row_gap * (ITEM_COUNT as f32 - 1.0)) / ITEM_COUNT as f32).clamp(24.0, 38.0);
 
         for i in 0..ITEM_COUNT {
             let ry = list_top + i as f32 * (row_h + row_gap);
@@ -800,11 +807,7 @@ impl EditorApp {
                     13.0,
                     rx + rw - 11.0,
                     text_y,
-                    if is_sel {
-                        accent_rgb
-                    } else {
-                        text_primary_rgb
-                    },
+                    if is_sel { accent_rgb } else { text_primary_rgb },
                     0.96,
                 );
             }
@@ -891,7 +894,9 @@ impl EditorApp {
                 .as_ref()
                 .is_none_or(|b| b.width() != prev_w || b.height() != prev_h);
         if needs_backdrop {
-            self.preview_backdrop = self.assets.build_backdrop(prev_w, prev_h, &self.config.theme);
+            self.preview_backdrop = self
+                .assets
+                .build_backdrop(prev_w, prev_h, &self.config.theme);
             self.backdrop_dirty = false;
         }
 
@@ -919,9 +924,13 @@ impl EditorApp {
             }
         }
 
-        if let Some(frame_border) =
-            rounded_rect(prev_x as f32, prev_y as f32, prev_w as f32, prev_h as f32, 4.0)
-        {
+        if let Some(frame_border) = rounded_rect(
+            prev_x as f32,
+            prev_y as f32,
+            prev_w as f32,
+            prev_h as f32,
+            4.0,
+        ) {
             stroke_path(&mut pixmap, &frame_border, border, 1.5);
         }
 
@@ -940,7 +949,11 @@ impl EditorApp {
             return;
         };
 
-        for (src, dst) in pixmap.data().chunks_exact(4).zip(canvas.chunks_exact_mut(4)) {
+        for (src, dst) in pixmap
+            .data()
+            .chunks_exact(4)
+            .zip(canvas.chunks_exact_mut(4))
+        {
             dst[0] = src[2];
             dst[1] = src[1];
             dst[2] = src[0];
@@ -1165,7 +1178,10 @@ fn discover_wallpapers(current: Option<&Path>) -> Vec<Option<PathBuf>> {
                     .collect();
                 found.sort();
                 for path in found {
-                    if !list.iter().any(|item| item.as_deref() == Some(path.as_path())) {
+                    if !list
+                        .iter()
+                        .any(|item| item.as_deref() == Some(path.as_path()))
+                    {
                         list.push(Some(path));
                     }
                 }
@@ -1197,8 +1213,16 @@ impl WindowHandler for EditorApp {
         configure: WindowConfigure,
         _serial: u32,
     ) {
-        let new_w = configure.new_size.0.map(NonZeroU32::get).unwrap_or(self.width);
-        let new_h = configure.new_size.1.map(NonZeroU32::get).unwrap_or(self.height);
+        let new_w = configure
+            .new_size
+            .0
+            .map(NonZeroU32::get)
+            .unwrap_or(self.width);
+        let new_h = configure
+            .new_size
+            .1
+            .map(NonZeroU32::get)
+            .unwrap_or(self.height);
         if new_w != self.width || new_h != self.height {
             self.width = new_w;
             self.height = new_h;

@@ -235,7 +235,10 @@ fn main() -> ExitCode {
                         eprintln!("Onay kaydi yazilamadi: {err}");
                         return ExitCode::FAILURE;
                     }
-                    println!("Yapilandirma kaydedildi ve onaylandi -> {}", target_path.display());
+                    println!(
+                        "Yapilandirma kaydedildi ve onaylandi -> {}",
+                        target_path.display()
+                    );
                     restart_running_daemon(config.as_deref());
                     ExitCode::SUCCESS
                 }
@@ -343,9 +346,7 @@ fn main() -> ExitCode {
                 ),
                 _ => ("× Latch", "latch daemon çalışmıyor", "stopped"),
             };
-            println!(
-                "{{\"text\":\"{text}\",\"tooltip\":\"{tooltip}\",\"class\":\"{class}\"}}"
-            );
+            println!("{{\"text\":\"{text}\",\"tooltip\":\"{tooltip}\",\"class\":\"{class}\"}}");
             ExitCode::SUCCESS
         }
     }
