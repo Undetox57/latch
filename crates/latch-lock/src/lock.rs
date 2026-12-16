@@ -1,6 +1,7 @@
 use crate::auth_worker::{AuthOutcome, authenticate_isolated};
 use latch_core::audit::{append_audit_event, default_audit_path};
 use latch_core::auth::current_username;
+use latch_core::intelligence::LockWidgetState;
 use latch_core::{LatchConfig, ProceduralBackdrop};
 use latch_platform::battery::{BatteryInfo, read_battery_info};
 use latch_platform::effects::FrameFxState;
@@ -46,6 +47,7 @@ pub struct LockOptions {
     pub dev_timeout_secs: Option<u64>,
     pub grace_secs: u64,
     pub steel_mode: bool,
+    pub simulated_battery: Option<BatteryInfo>,
 }
 
 struct SurfaceEntry {
@@ -89,6 +91,7 @@ struct LatchApp {
     last_grace_tick: Instant,
     last_minute: (i32, i32),
     battery: Option<BatteryInfo>,
+    battery_simulated: bool,
     last_battery_check: Instant,
 
     started_at: Instant,
@@ -153,7 +156,10 @@ pub fn run_lock(config: LatchConfig, options: LockOptions) -> Result<(), String>
         grace: (options.grace_secs > 0).then(|| (now, Duration::from_secs(options.grace_secs))),
         last_grace_tick: now,
         last_minute: current_minute_key(),
-        battery: (!options.steel_mode).then(read_battery_info).flatten(),
+        battery: options
+            .simulated_battery
+            .or_else(|| (!options.steel_mode).then(read_battery_info).flatten()),
+        battery_simulated: options.simulated_battery.is_some(),
         last_battery_check: now,
         started_at: now,
         last_activity: now,
@@ -591,7 +597,10 @@ impl LatchApp {
             self.dirty = true;
         }
 
-        if !self.steel_mode && self.last_battery_check.elapsed() >= Duration::from_secs(15) {
+        if !self.steel_mode
+            && !self.battery_simulated
+            && self.last_battery_check.elapsed() >= Duration::from_secs(15)
+        {
             self.last_battery_check = Instant::now();
             let latest = read_battery_info();
             if latest != self.battery {
@@ -660,7 +669,19 @@ impl LatchApp {
         if let Some(rem) = self.grace_remaining_secs() {
             return Some(format!("Şifresiz açmak için dokun ({rem} sn)"));
         }
-        None
+        let widget_state = if self.visual_state == VisualState::Verifying {
+            LockWidgetState::Verifying
+        } else if self.modifiers.caps_lock {
+            LockWidgetState::CapsWarning
+        } else if !self.password.is_empty() {
+            LockWidgetState::Typing
+        } else {
+            LockWidgetState::Idle
+        };
+        self.config
+            .states
+            .resolve_label(widget_state)
+            .map(ToOwned::to_owned)
     }
 
     fn redraw_all(&mut self) {

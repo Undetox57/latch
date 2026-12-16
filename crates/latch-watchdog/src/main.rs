@@ -30,6 +30,10 @@ struct Cli {
     preset: Option<String>,
     #[arg(long)]
     backdrop: Option<String>,
+    #[arg(long)]
+    profile: Option<String>,
+    #[arg(long)]
+    sim: Option<String>,
     #[arg(long, hide = true)]
     simulate_crash: bool,
 }
@@ -96,6 +100,12 @@ fn spawn_lock(
         }
         if let Some(backdrop) = &cli.backdrop {
             cmd.arg("--backdrop").arg(backdrop);
+        }
+        if let Some(profile) = &cli.profile {
+            cmd.arg("--profile").arg(profile);
+        }
+        if let Some(sim) = &cli.sim {
+            cmd.arg("--sim").arg(sim);
         }
     }
     if allow_simulate && cli.simulate_crash {

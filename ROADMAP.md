@@ -16,7 +16,7 @@
 ## K — Çelik Çekirdek, Güvenlik ve Kurtarma (K1–K7)
 - [x] **K1** — Değiştirilemez Çelik Çekirdek (GPU/tema bağımsız yedek giriş ekranı)
 - [x] **K2** — Kör Kimlik Doğrulama (parola belleği `zeroize` ile temizlenir, tema katmanına sızmaz)
-- [ ] **K3** — İzin Kalkanı (indirilen tema/eklenti sandbox'ı)
+- [x] **K3** — İzin Kalkanı (indirilen tema/eklenti sandbox'ı)
 - [x] **K4** — Çökme Döngüsü Kırıcı (tekrarlayan hatada otomatik güvenli mod)
 - [x] **K5** — Çevrimdışı Acil Kurtarma Kodları (tek kullanımlık, tuzlanmış hash'li kodlar)
 - [ ] **K6** — Bildirim ve Pencere Sızıntısı Kalkanı (yalnızca özet sayaç)
@@ -30,8 +30,8 @@
 - [ ] **G5** — İşitsel Özelleştirme (mekanik klavye, kasa kadranı, retro hata sesleri)
 - [ ] **G6** — Kamufle Modu (sahte Windows güncellemesi, sahte terminal, arıza ekranı)
 - [ ] **G7** — Mekanik / İnteraktif Kilit Widget'ları (çelik kasa kadranı, piyano tuşları, desen, ritim)
-- [ ] **G8** — Koşula Göre Tema Geçişi (saat, pil, ağ durumuna göre otomatik geçiş)
-- [ ] **G9** — Profil Tabanlı Tema Geçişi (ev, ofis, gece, oyun)
+- [x] **G8** — Koşula Göre Tema Geçişi (saat, pil, ağ durumuna göre otomatik geçiş)
+- [x] **G9** — Profil Tabanlı Tema Geçişi (ev, ofis, gece, oyun)
 - [ ] **G10** — Masa Saati / Ambient Modu
 - [x] **G11** — Prosedürel Canlı Arka Planlar
 
@@ -85,12 +85,12 @@
 - [ ] **UX15** — Çok Modlu Çalışma Alanı (Stüdyo → Tasarımcı → Atölye)
 
 ## F — `.latch` Formatı, Paketleme ve Ekosistem (F1–F6)
-- [ ] **F1** — Tek Dosya ve Şeffaf İçerik (`.latch` arşivi)
-- [ ] **F2** — Parçalı Paylaşım (Mikro Paketler)
-- [ ] **F3** — İhtiyaç Bildirimi ve Geleceğe Dayanıklılık (Manifest)
-- [ ] **F4** — Dışa Aktarma Sırasında Otomatik Patates PC Diyeti
-- [ ] **F5** — Kendi Widget'ını Paketle (Prefab Sistemi)
-- [ ] **F6** — Sıfır Bulut ve Tam Özgür Paylaşım
+- [x] **F1** — Tek Dosya ve Şeffaf İçerik (`.latch` arşivi)
+- [x] **F2** — Parçalı Paylaşım (Mikro Paketler)
+- [x] **F3** — İhtiyaç Bildirimi ve Geleceğe Dayanıklılık (Manifest)
+- [x] **F4** — Dışa Aktarma Sırasında Otomatik Patates PC Diyeti
+- [x] **F5** — Kendi Widget'ını Paketle (Prefab Sistemi)
+- [x] **F6** — Sıfır Bulut ve Tam Özgür Paylaşım
 
 ## L — Linux, Wayland ve Niri Entegrasyonu (L1–L5)
 - [ ] **L1** — Kademeli Grafik Motoru (Vulkan → OpenGL ES → CPU `tiny-skia`)
@@ -106,7 +106,7 @@
 - [ ] **T4** — Canlı Teşhis Aracı
 
 ## M — Tema Zekâsı ve Veri Modeli (M1–M4)
-- [ ] **M1** — Kullanıcı Değişkenleri
-- [ ] **M2** — Widget Durum Makinesi (State Machine)
+- [x] **M1** — Kullanıcı Değişkenleri
+- [x] **M2** — Widget Durum Makinesi (State Machine)
 - [x] **M3** — Otomatik Sürüm Göçü (`schema_version` ve ileriye dönük göç katmanı)
-- [ ] **M4** — Gömülü Simülasyon Profilleri
+- [x] **M4** — Gömülü Simülasyon Profilleri

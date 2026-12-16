@@ -621,7 +621,7 @@ dependencies = [
 
 [[package]]
 name = "latch-core"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "libc",
  "serde",
@@ -631,7 +631,7 @@ dependencies = [
 
 [[package]]
 name = "latch-editor"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "clap",
  "latch-core",
@@ -645,7 +645,7 @@ dependencies = [
 
 [[package]]
 name = "latch-lock"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "clap",
  "latch-core",
@@ -658,7 +658,7 @@ dependencies = [
 
 [[package]]
 name = "latch-platform"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "ab_glyph",
  "image",
@@ -670,7 +670,7 @@ dependencies = [
 
 [[package]]
 name = "latch-watchdog"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "clap",
  "latch-core",
@@ -678,7 +678,7 @@ dependencies = [
 
 [[package]]
 name = "latchctl"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "clap",
  "latch-core",

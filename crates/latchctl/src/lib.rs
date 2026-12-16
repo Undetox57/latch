@@ -4,6 +4,13 @@ use clap::{Parser, Subcommand};
 use daemon::DaemonOptions;
 use latch_core::audit::{append_audit_event, default_audit_path, read_recent_audit_events};
 use latch_core::auth::{authenticate_current_user, current_username, resolve_pam_service};
+use latch_core::intelligence::{
+    active_profile_path, builtin_simulations, load_active_profile, save_active_profile,
+};
+use latch_core::package::{
+    ExportOptions, ImportOptions, PackageKind, PrefabSpec, default_library_root,
+    export_config_package, export_prefab_package, import_package, inspect_package,
+};
 use latch_core::pretest::{
     PretestStatus, config_fingerprint, default_state_path, record_pretest_pass,
     verify_pretest_state,
@@ -13,7 +20,10 @@ use latch_core::vault::{
     clear_duress_pin, clear_vault_password, default_vault_path, set_duress_pin, set_vault_password,
     vault_status,
 };
-use latch_core::{LatchConfig, load_config, load_config_with_migration, resolve_sibling_binary};
+use latch_core::{
+    LatchConfig, default_config_path, load_config, load_config_with_migration,
+    resolve_sibling_binary,
+};
 use latch_platform::ipc::{notify_waybar, send_daemon_command};
 use std::fs;
 use std::io::{self, BufRead, Write};
@@ -55,6 +65,84 @@ enum VaultAction {
 }
 
 #[derive(Subcommand)]
+enum PackAction {
+    /// Mevcut ayari tek dosyalik seffaf .latch paketi olarak disa aktarir (F1-F4, F6)
+    Export {
+        /// Cikti .latch dosya yolu
+        output: PathBuf,
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        /// Paket turu: theme, preset, palette (F2)
+        #[arg(long, default_value = "theme")]
+        kind: String,
+        #[arg(long, default_value = "soft-edge-custom")]
+        name: String,
+        #[arg(long, default_value = "Undetox57")]
+        author: String,
+        #[arg(long, default_value = "Latch .latch tema paketi")]
+        description: String,
+        /// Duvar kagidi dosyasini pakete dahil etmez
+        #[arg(long)]
+        no_wallpaper: bool,
+        /// F4 otomatik Patates PC diyetini devre disi birakir
+        #[arg(long)]
+        no_diet: bool,
+    },
+    /// .latch paketinin manifestosunu, SHA-256 butunlugunu ve K3 izinlerini denetler
+    Inspect {
+        /// Denetlenecek .latch dosyasi
+        package: PathBuf,
+    },
+    /// .latch paketini K3 izin kalkanindan gecirip yerel kutuphaneye (istege bagli aktif ayara) kurar
+    Import {
+        /// Ice aktarilacak .latch dosyasi
+        package: PathBuf,
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        /// K3: Paket icindeki [hooks] kabuk komutlarina acik izin verir
+        #[arg(long)]
+        allow_hooks: bool,
+        /// Ice aktarilan temayi/efekti dogrudan aktif config.toml dosyasina uygular
+        #[arg(long)]
+        apply: bool,
+    },
+    /// F5: Kendi ozel widget'ini (Prefab) .latch mikro paketi olarak uretir
+    Prefab {
+        /// Cikti .latch dosya yolu
+        output: PathBuf,
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long, default_value = "battery")]
+        data_source: String,
+        #[arg(long, default_value = "#d6b88d")]
+        accent: String,
+        #[arg(long)]
+        service: Option<String>,
+        #[arg(long, default_value = "Undetox57")]
+        author: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProfileAction {
+    /// Tanimli ve aktif tema profillerini listeler (G9)
+    List {
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
+    /// Aktif tema profilini degistirir (G9)
+    Set {
+        name: String,
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
+    /// Aktif tema profilini temizleyip varsayilana doner
+    Clear,
+}
+
+#[derive(Subcommand)]
 enum Commands {
     /// Varsayilan Soft-Edge yapilandirmasini yazdirir veya dosyaya yazar
     InitConfig {
@@ -66,7 +154,7 @@ enum Commands {
         #[arg(short, long)]
         config: Option<PathBuf>,
     },
-    /// Aktif yapilandirma, PAM/Vault, on-test, kurtarma ve daemon durumunu gosterir
+    /// Aktif yapilandirma, PAM/Vault, on-test, profil, kurtarma ve daemon durumunu gosterir
     Status {
         #[arg(short, long)]
         config: Option<PathBuf>,
@@ -86,9 +174,23 @@ enum Commands {
         #[command(subcommand)]
         action: VaultAction,
     },
+    /// .latch tema/efekt/palet/prefab paketlerini yonetir (K3, F1-F6)
+    Pack {
+        #[command(subcommand)]
+        action: PackAction,
+    },
+    /// Profil tabanli tema gecisini yonetir (G9)
+    Profile {
+        #[command(subcommand)]
+        action: ProfileAction,
+    },
+    /// Gomulu ve ozel simulasyon profillerini listeler (M4)
+    Simulations {
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
     /// Kilit ve guvenlik olay gunlugunu goruntuler (E2)
     Log {
-        /// Gosterilecek son kayit sayisi
         #[arg(short = 'n', long, default_value_t = 20)]
         lines: usize,
     },
@@ -113,6 +215,12 @@ enum Commands {
         /// Gecici prosedurel arka plan (off, aurora, grid, starfield, wave)
         #[arg(long)]
         backdrop: Option<String>,
+        /// G9: Belirli bir tema profiliyle kilitle
+        #[arg(long)]
+        profile: Option<String>,
+        /// M4: Gomulu simulasyon profiliyle kilitle
+        #[arg(long)]
+        sim: Option<String>,
         #[arg(long, hide = true)]
         simulate_crash: bool,
     },
@@ -220,6 +328,8 @@ pub fn run() -> ExitCode {
             let recovery_path = default_recovery_path();
             let vault_path = default_vault_path();
             let audit_path = default_audit_path();
+            let active_prof =
+                load_active_profile(&active_profile_path()).unwrap_or_else(|| "varsayilan".into());
 
             println!("Surum        : v{}", env!("CARGO_PKG_VERSION"));
             println!(
@@ -269,6 +379,12 @@ pub fn run() -> ExitCode {
                 } else {
                     "kapali"
                 }
+            );
+            println!(
+                "Tema Zekasi  : profil={active_prof}, degisken={}, kural={}, simulasyon={} (M1/M4/G8/G9)",
+                cfg.vars.len(),
+                cfg.rules.len(),
+                cfg.simulations.len() + builtin_simulations().len()
             );
             println!(
                 "Dinamik FPS  : {} FPS, {} sn sonra 0 FPS uyku (D2)",
@@ -374,6 +490,29 @@ pub fn run() -> ExitCode {
             }
         }
         Commands::Vault { action } => handle_vault_action(action),
+        Commands::Pack { action } => handle_pack_action(action),
+        Commands::Profile { action } => handle_profile_action(action),
+        Commands::Simulations { config } => {
+            let (cfg, _) = match load_config(config.as_deref()) {
+                Ok(res) => res,
+                Err(err) => {
+                    eprintln!("{err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            println!("Yerlesik simulasyon profilleri (M4):");
+            for sim in builtin_simulations() {
+                println!("  - {:<14} : {}", sim.name, sim.description);
+            }
+            if !cfg.simulations.is_empty() {
+                println!("\nYapilandirmadaki ozel profiller:");
+                for sim in &cfg.simulations {
+                    println!("  - {:<14} : {}", sim.name, sim.description);
+                }
+            }
+            println!("\nTest ornegi: latch lock --sim gece-crt --dev-timeout 12");
+            ExitCode::SUCCESS
+        }
         Commands::Log { lines } => {
             let path = default_audit_path();
             match read_recent_audit_events(&path, lines) {
@@ -418,6 +557,8 @@ pub fn run() -> ExitCode {
             steel,
             preset,
             backdrop,
+            profile,
+            sim,
             simulate_crash,
         } => {
             if !steel {
@@ -462,6 +603,12 @@ pub fn run() -> ExitCode {
             }
             if let Some(b) = backdrop {
                 cmd.arg("--backdrop").arg(b);
+            }
+            if let Some(prof) = profile {
+                cmd.arg("--profile").arg(prof);
+            }
+            if let Some(s) = sim {
+                cmd.arg("--sim").arg(s);
             }
             if simulate_crash {
                 cmd.arg("--simulate-crash");
@@ -546,6 +693,272 @@ pub fn run() -> ExitCode {
             println!("{{\"text\":\"{text}\",\"tooltip\":\"{tooltip}\",\"class\":\"{class}\"}}");
             ExitCode::SUCCESS
         }
+    }
+}
+
+fn handle_pack_action(action: PackAction) -> ExitCode {
+    match action {
+        PackAction::Export {
+            output,
+            config,
+            kind,
+            name,
+            author,
+            description,
+            no_wallpaper,
+            no_diet,
+        } => {
+            let Some(pkg_kind) = PackageKind::parse(&kind) else {
+                eprintln!("Gecersiz paket turu: {kind} (beklenen: theme, preset, palette)");
+                return ExitCode::FAILURE;
+            };
+            if pkg_kind == PackageKind::Prefab {
+                eprintln!("Prefab icin `latch pack prefab` alt komutunu kullanin.");
+                return ExitCode::FAILURE;
+            }
+            let (cfg, _) = match load_config(config.as_deref()) {
+                Ok(res) => res,
+                Err(err) => {
+                    eprintln!("{err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let opts = ExportOptions {
+                kind: pkg_kind,
+                name,
+                author,
+                description,
+                include_wallpaper: !no_wallpaper,
+                potato_diet: !no_diet,
+            };
+            match export_config_package(&cfg, &output, &opts) {
+                Ok(manifest) => {
+                    println!("Paket olusturuldu -> {}", output.display());
+                    println!(
+                        "  Tur: {} | Ad: {} | Dosya: {} | Patates Diyeti: {}",
+                        manifest.kind.as_str(),
+                        manifest.name,
+                        manifest.files.len(),
+                        if manifest.diet_applied {
+                            "evet"
+                        } else {
+                            "hayir"
+                        }
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("Paketleme hatasi: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        PackAction::Inspect { package } => match inspect_package(&package) {
+            Ok(report) => {
+                let m = &report.manifest;
+                println!(
+                    "Paket        : {} ({} bayt)",
+                    package.display(),
+                    report.total_bytes
+                );
+                println!("Ad / Yazar   : {} — {}", m.name, m.author);
+                println!(
+                    "Tur / Format : {} (v{}, min Latch v{})",
+                    m.kind.as_str(),
+                    m.format_version,
+                    m.min_latch_version
+                );
+                println!("Aciklama     : {}", m.description);
+                println!(
+                    "Patates Diet : {}",
+                    if m.diet_applied {
+                        "uygulandi (F4)"
+                    } else {
+                        "hayir"
+                    }
+                );
+                println!(
+                    "K3 Izinleri  : hooks={}, duvar_kagidi={}, ozel_font={}",
+                    m.permissions.hooks, m.permissions.bundled_wallpaper, m.permissions.custom_font
+                );
+                println!("Icerik (SHA-256 dogrulandi):");
+                for (name, size) in &report.entry_sizes {
+                    println!("  - {name:<28} ({size} bayt)");
+                }
+                for warn in &report.warnings {
+                    println!("! {warn}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("Denetim basarisiz: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        PackAction::Import {
+            package,
+            config,
+            allow_hooks,
+            apply,
+        } => {
+            let (base_cfg, loaded_path) = match load_config(config.as_deref()) {
+                Ok(res) => res,
+                Err(err) => {
+                    eprintln!("{err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let opts = ImportOptions {
+                allow_hooks,
+                library_root: default_library_root(),
+            };
+            match import_package(&package, &base_cfg, &opts) {
+                Ok(res) => {
+                    println!(
+                        "Paket kuruldu -> {} (tur: {})",
+                        res.installed_dir.display(),
+                        res.manifest.kind.as_str()
+                    );
+                    if res.stripped_hooks > 0 {
+                        println!(
+                            "K3 Izin Kalkani: {} adet kabuk kancasi guvenlik icin sokuldu.",
+                            res.stripped_hooks
+                        );
+                    }
+                    if let Some(prefab) = res.prefab {
+                        println!(
+                            "Prefab kaydedildi: {} (kaynak: {})",
+                            prefab.title, prefab.data_source
+                        );
+                    }
+                    if apply && let Some(new_cfg) = res.merged_config {
+                        let target = config.or(loaded_path).unwrap_or_else(default_config_path);
+                        let serialized = match toml::to_string_pretty(&new_cfg) {
+                            Ok(s) => s,
+                            Err(err) => {
+                                eprintln!("TOML serilestirme hatasi: {err}");
+                                return ExitCode::FAILURE;
+                            }
+                        };
+                        if let Some(parent) = target.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        if let Err(err) = fs::write(&target, serialized) {
+                            eprintln!("Yapilandirma yazilamadi: {err}");
+                            return ExitCode::FAILURE;
+                        }
+                        println!("Aktif ayara uygulandi -> {}", target.display());
+                        println!("Guvenlik icin `latch test` calistirip yeni ayari onaylayin.");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("Ice aktarma hatasi: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        PackAction::Prefab {
+            output,
+            id,
+            title,
+            data_source,
+            accent,
+            service,
+            author,
+        } => {
+            let spec = PrefabSpec {
+                id,
+                title,
+                data_source,
+                accent,
+                service_toggle: service,
+                sound_cue: None,
+                wallpaper_asset: None,
+            };
+            match export_prefab_package(&spec, &output, &author) {
+                Ok(m) => {
+                    println!(
+                        "Prefab paketi olusturuldu -> {} ({})",
+                        output.display(),
+                        m.name
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("Prefab paketleme hatasi: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+    }
+}
+
+fn handle_profile_action(action: ProfileAction) -> ExitCode {
+    let path = active_profile_path();
+    match action {
+        ProfileAction::List { config } => {
+            let (cfg, _) = match load_config(config.as_deref()) {
+                Ok(res) => res,
+                Err(err) => {
+                    eprintln!("{err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let current = load_active_profile(&path);
+            println!(
+                "Aktif profil: {}",
+                current.as_deref().unwrap_or("varsayilan")
+            );
+            if cfg.profiles.is_empty() {
+                println!("Tanimli ozel profil yok ([profiles.<ad>] ile ekleyebilirsiniz).");
+            } else {
+                for (name, prof) in &cfg.profiles {
+                    let mark = if current.as_deref() == Some(name.as_str()) {
+                        "*"
+                    } else {
+                        " "
+                    };
+                    let desc = prof.description.as_deref().unwrap_or("-");
+                    println!(" {mark} {name:<14} : {desc}");
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        ProfileAction::Set { name, config } => {
+            let (cfg, _) = match load_config(config.as_deref()) {
+                Ok(res) => res,
+                Err(err) => {
+                    eprintln!("{err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if !cfg.profiles.contains_key(&name) {
+                eprintln!(
+                    "Uyari: '{name}' profili config.toml icinde [profiles.{name}] olarak tanimli degil; yine de aktif olarak kaydediliyor."
+                );
+            }
+            match save_active_profile(&path, Some(&name)) {
+                Ok(()) => {
+                    println!("Aktif profil -> {name}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("{err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        ProfileAction::Clear => match save_active_profile(&path, None) {
+            Ok(()) => {
+                println!("Aktif profil temizlendi (varsayilan).");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::FAILURE
+            }
+        },
     }
 }
 

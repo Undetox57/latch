@@ -1,15 +1,19 @@
 pub mod audit;
 pub mod auth;
 pub mod crypto;
+pub mod intelligence;
+pub mod package;
 pub mod pretest;
 pub mod recovery;
 pub mod vault;
 
+use intelligence::{SimulationProfile, ThemeProfile, ThemeRule, WidgetStatesConfig};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 
 fn default_schema_version() -> u32 {
     SCHEMA_VERSION
@@ -270,6 +274,16 @@ pub struct LatchConfig {
     pub effects: EffectsConfig,
     pub performance: PerformanceConfig,
     pub theme: ThemeConfig,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vars: BTreeMap<String, String>,
+    #[serde(default)]
+    pub states: WidgetStatesConfig,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profiles: BTreeMap<String, ThemeProfile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<ThemeRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub simulations: Vec<SimulationProfile>,
 }
 
 impl Default for LatchConfig {
@@ -283,6 +297,11 @@ impl Default for LatchConfig {
             effects: EffectsConfig::default(),
             performance: PerformanceConfig::default(),
             theme: ThemeConfig::default(),
+            vars: BTreeMap::new(),
+            states: WidgetStatesConfig::default(),
+            profiles: BTreeMap::new(),
+            rules: Vec::new(),
+            simulations: Vec::new(),
         }
     }
 }
@@ -559,7 +578,7 @@ impl LatchConfig {
         if !(2..=120).contains(&self.performance.idle_drop_seconds) {
             errors.push("performance.idle_drop_seconds 2 ile 120 arasinda olmali".into());
         }
-        for (name, hex) in [
+        for (name, raw_hex) in [
             ("background", &self.theme.background),
             ("surface", &self.theme.surface),
             ("border", &self.theme.border),
@@ -568,8 +587,11 @@ impl LatchConfig {
             ("accent", &self.theme.accent),
             ("danger", &self.theme.danger),
         ] {
-            if !is_valid_hex(hex) {
-                errors.push(format!("theme.{name} gecerli #RRGGBB rengi degil: {hex}"));
+            let resolved = intelligence::interpolate_vars(raw_hex, &self.vars);
+            if !is_valid_hex(&resolved) {
+                errors.push(format!(
+                    "theme.{name} gecerli #RRGGBB rengi degil: {resolved}"
+                ));
             }
         }
 
@@ -602,9 +624,9 @@ mod tests {
     }
 
     #[test]
-    fn legacy_v2_config_migrates_to_v3() {
+    fn legacy_v3_config_migrates_to_v4() {
         let legacy = r#"
-schema_version = 2
+schema_version = 3
 [timeouts]
 lock_seconds = 180
 dpms_off_seconds = 300
@@ -613,8 +635,8 @@ dpms_off_seconds = 300
         assert!(migrated);
         assert_eq!(cfg.schema_version, SCHEMA_VERSION);
         assert_eq!(cfg.timeouts.lock_seconds, 180);
-        assert_eq!(cfg.effects.preset, EffectPreset::None);
-        assert_eq!(cfg.performance.max_fps, 30);
+        assert!(cfg.vars.is_empty());
+        assert!(cfg.profiles.is_empty());
         assert!(cfg.validate().is_ok());
     }
 
