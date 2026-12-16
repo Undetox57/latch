@@ -2,8 +2,8 @@ mod auth_worker;
 mod lock;
 
 use clap::Parser;
-use latch_core::load_config;
 use latch_core::pretest::{PretestStatus, default_state_path, verify_pretest_state};
+use latch_core::{EffectPreset, ProceduralBackdrop, load_config};
 use lock::LockOptions;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -17,19 +17,20 @@ use std::process::ExitCode;
 struct Cli {
     #[arg(short, long)]
     config: Option<PathBuf>,
-    /// Gelistirme guvenlik sayaci: belirtilen saniye sonunda kilidi otomatik acar
     #[arg(long)]
     dev_timeout: Option<u64>,
-    /// Kilitlendikten sonraki ilk N saniyede hareket/tusla sifresiz acilma suresi
     #[arg(long, default_value_t = 0)]
     grace: u64,
-    /// K1: Degistirilemez Celik Cekirdek modu (tema/font/duvar kagidi yuklemez)
     #[arg(long)]
     steel: bool,
-    /// K4 watchdog dogrulamasi icin kontrollu cokme simule eder
+    /// Gecici efekt on ayari (none, crt, vhs, chromatic, frost)
+    #[arg(long)]
+    preset: Option<String>,
+    /// Gecici prosedurel arka plan (off, aurora, grid, starfield, wave)
+    #[arg(long)]
+    backdrop: Option<String>,
     #[arg(long, hide = true)]
     simulate_crash: bool,
-    /// T1: Izole dogrulama alt sureci modu
     #[arg(long, hide = true)]
     auth_worker: bool,
     #[arg(long, hide = true)]
@@ -54,7 +55,7 @@ fn main() -> ExitCode {
         return ExitCode::from(42);
     }
 
-    let cfg = if cli.steel {
+    let mut cfg = if cli.steel {
         load_config(cli.config.as_deref())
             .map(|(c, _)| c)
             .unwrap_or_default()
@@ -81,6 +82,27 @@ fn main() -> ExitCode {
         }
         cfg
     };
+
+    if !cli.steel {
+        if let Some(raw_preset) = cli.preset.as_deref() {
+            let Some(preset) = EffectPreset::parse(raw_preset) else {
+                eprintln!(
+                    "Gecersiz --preset degeri: {raw_preset} (beklenen: none, crt, vhs, chromatic, frost)"
+                );
+                return ExitCode::FAILURE;
+            };
+            cfg.effects.preset = preset;
+        }
+        if let Some(raw_backdrop) = cli.backdrop.as_deref() {
+            let Some(backdrop) = ProceduralBackdrop::parse(raw_backdrop) else {
+                eprintln!(
+                    "Gecersiz --backdrop degeri: {raw_backdrop} (beklenen: off, aurora, grid, starfield, wave)"
+                );
+                return ExitCode::FAILURE;
+            };
+            cfg.effects.procedural_backdrop = backdrop;
+        }
+    }
 
     let options = LockOptions {
         dev_timeout_secs: cli.dev_timeout,

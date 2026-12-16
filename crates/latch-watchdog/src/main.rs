@@ -26,6 +26,10 @@ struct Cli {
     grace: u64,
     #[arg(long)]
     steel: bool,
+    #[arg(long)]
+    preset: Option<String>,
+    #[arg(long)]
+    backdrop: Option<String>,
     #[arg(long, hide = true)]
     simulate_crash: bool,
 }
@@ -86,6 +90,13 @@ fn spawn_lock(
     }
     if steel {
         cmd.arg("--steel");
+    } else {
+        if let Some(preset) = &cli.preset {
+            cmd.arg("--preset").arg(preset);
+        }
+        if let Some(backdrop) = &cli.backdrop {
+            cmd.arg("--backdrop").arg(backdrop);
+        }
     }
     if allow_simulate && cli.simulate_crash {
         cmd.arg("--simulate-crash");

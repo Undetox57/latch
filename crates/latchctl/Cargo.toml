@@ -4,14 +4,6 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 
-[[bin]]
-name = "latchctl"
-path = "src/main.rs"
-
-[[bin]]
-name = "latch"
-path = "src/main.rs"
-
 [dependencies]
 latch-core = { path = "../latch-core" }
 latch-platform = { path = "../latch-platform", default-features = false, features = ["logind"] }

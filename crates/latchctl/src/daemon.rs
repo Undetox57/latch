@@ -436,11 +436,9 @@ impl Dispatch<ExtIdleNotificationV1, IdleKind> for DaemonApp {
                     state.update_monitors(false);
                 }
             }
-            (_, ext_idle_notification_v1::Event::Resumed) => {
-                if state.monitors_off {
-                    eprintln!("[latch-daemon] Etkinlik algilandi -> DPMS on.");
-                    state.update_monitors(true);
-                }
+            (_, ext_idle_notification_v1::Event::Resumed) if state.monitors_off => {
+                eprintln!("[latch-daemon] Etkinlik algilandi -> DPMS on.");
+                state.update_monitors(true);
             }
             _ => {}
         }

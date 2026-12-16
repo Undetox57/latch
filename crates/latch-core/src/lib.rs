@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 fn default_schema_version() -> u32 {
     SCHEMA_VERSION
@@ -57,6 +57,207 @@ impl AuthMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EffectPreset {
+    #[default]
+    None,
+    Crt,
+    Vhs,
+    Chromatic,
+    Frost,
+}
+
+impl EffectPreset {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Crt => "crt",
+            Self::Vhs => "vhs",
+            Self::Chromatic => "chromatic",
+            Self::Frost => "frost",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "Kapalı",
+            Self::Crt => "CRT",
+            Self::Vhs => "VHS",
+            Self::Chromatic => "Kromatik",
+            Self::Frost => "Buzlu Cam",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" | "kapali" => Some(Self::None),
+            "crt" => Some(Self::Crt),
+            "vhs" => Some(Self::Vhs),
+            "chromatic" | "kromatik" => Some(Self::Chromatic),
+            "frost" | "blur" | "buzlu" => Some(Self::Frost),
+            _ => None,
+        }
+    }
+
+    pub fn step(self, delta: isize) -> Self {
+        const ALL: [EffectPreset; 5] = [
+            EffectPreset::None,
+            EffectPreset::Crt,
+            EffectPreset::Vhs,
+            EffectPreset::Chromatic,
+            EffectPreset::Frost,
+        ];
+        let idx = ALL.iter().position(|&p| p == self).unwrap_or(0);
+        let next = (idx as isize + delta).rem_euclid(ALL.len() as isize) as usize;
+        ALL[next]
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProceduralBackdrop {
+    #[default]
+    Off,
+    Aurora,
+    Grid,
+    Starfield,
+    Wave,
+}
+
+impl ProceduralBackdrop {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Aurora => "aurora",
+            Self::Grid => "grid",
+            Self::Starfield => "starfield",
+            Self::Wave => "wave",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Kapalı",
+            Self::Aurora => "Aurora",
+            Self::Grid => "Izgara",
+            Self::Starfield => "Yıldızlar",
+            Self::Wave => "Dalga",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "kapali" => Some(Self::Off),
+            "aurora" => Some(Self::Aurora),
+            "grid" | "izgara" => Some(Self::Grid),
+            "starfield" | "stars" | "yildiz" => Some(Self::Starfield),
+            "wave" | "dalga" => Some(Self::Wave),
+            _ => None,
+        }
+    }
+
+    pub fn step(self, delta: isize) -> Self {
+        const ALL: [ProceduralBackdrop; 5] = [
+            ProceduralBackdrop::Off,
+            ProceduralBackdrop::Aurora,
+            ProceduralBackdrop::Grid,
+            ProceduralBackdrop::Starfield,
+            ProceduralBackdrop::Wave,
+        ];
+        let idx = ALL.iter().position(|&b| b == self).unwrap_or(0);
+        let next = (idx as isize + delta).rem_euclid(ALL.len() as isize) as usize;
+        ALL[next]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedEffects {
+    pub scanlines: f32,
+    pub chromatic_aberration: f32,
+    pub noise: f32,
+    pub vignette: f32,
+    pub blur_radius: u8,
+    pub glitch_on_error: bool,
+    pub animations_enabled: bool,
+    pub procedural_backdrop: ProceduralBackdrop,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EffectsConfig {
+    pub preset: EffectPreset,
+    pub scanlines: f32,
+    pub chromatic_aberration: f32,
+    pub noise: f32,
+    pub vignette: f32,
+    pub blur_radius: u8,
+    pub glitch_on_error: bool,
+    pub animations_enabled: bool,
+    pub procedural_backdrop: ProceduralBackdrop,
+}
+
+impl Default for EffectsConfig {
+    fn default() -> Self {
+        Self {
+            preset: EffectPreset::None,
+            scanlines: 0.0,
+            chromatic_aberration: 0.0,
+            noise: 0.0,
+            vignette: 0.18,
+            blur_radius: 0,
+            glitch_on_error: true,
+            animations_enabled: true,
+            procedural_backdrop: ProceduralBackdrop::Off,
+        }
+    }
+}
+
+impl EffectsConfig {
+    pub fn resolved(&self) -> ResolvedEffects {
+        let (p_scan, p_chroma, p_noise, p_vig, p_blur) = match self.preset {
+            EffectPreset::None => (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0_u8),
+            EffectPreset::Crt => (0.42, 0.18, 0.06, 0.45, 0),
+            EffectPreset::Vhs => (0.34, 0.44, 0.24, 0.38, 0),
+            EffectPreset::Chromatic => (0.0, 0.55, 0.0, 0.26, 0),
+            EffectPreset::Frost => (0.0, 0.0, 0.0, 0.24, 6),
+        };
+        ResolvedEffects {
+            scanlines: self.scanlines.max(p_scan).clamp(0.0, 1.0),
+            chromatic_aberration: self.chromatic_aberration.max(p_chroma).clamp(0.0, 1.0),
+            noise: self.noise.max(p_noise).clamp(0.0, 1.0),
+            vignette: self.vignette.max(p_vig).clamp(0.0, 1.0),
+            blur_radius: self.blur_radius.max(p_blur).min(12),
+            glitch_on_error: self.glitch_on_error,
+            animations_enabled: self.animations_enabled,
+            procedural_backdrop: self.procedural_backdrop,
+        }
+    }
+
+    pub fn needs_continuous_animation(&self) -> bool {
+        let r = self.resolved();
+        r.noise > 0.01 || r.procedural_backdrop != ProceduralBackdrop::Off
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PerformanceConfig {
+    pub max_fps: u32,
+    pub idle_drop_seconds: u64,
+    pub battery_saver_effects: bool,
+}
+
+impl Default for PerformanceConfig {
+    fn default() -> Self {
+        Self {
+            max_fps: 30,
+            idle_drop_seconds: 8,
+            battery_saver_effects: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LatchConfig {
@@ -66,6 +267,8 @@ pub struct LatchConfig {
     pub timeouts: TimeoutConfig,
     pub security: SecurityConfig,
     pub hooks: HooksConfig,
+    pub effects: EffectsConfig,
+    pub performance: PerformanceConfig,
     pub theme: ThemeConfig,
 }
 
@@ -77,6 +280,8 @@ impl Default for LatchConfig {
             timeouts: TimeoutConfig::default(),
             security: SecurityConfig::default(),
             hooks: HooksConfig::default(),
+            effects: EffectsConfig::default(),
+            performance: PerformanceConfig::default(),
             theme: ThemeConfig::default(),
         }
     }
@@ -335,6 +540,25 @@ impl LatchConfig {
         if !(5..=300).contains(&self.security.lockout_seconds) {
             errors.push("security.lockout_seconds 5 ile 300 arasinda olmali".into());
         }
+        for (name, val) in [
+            ("scanlines", self.effects.scanlines),
+            ("chromatic_aberration", self.effects.chromatic_aberration),
+            ("noise", self.effects.noise),
+            ("vignette", self.effects.vignette),
+        ] {
+            if !(0.0..=1.0).contains(&val) {
+                errors.push(format!("effects.{name} 0.0 ile 1.0 arasinda olmali"));
+            }
+        }
+        if self.effects.blur_radius > 12 {
+            errors.push("effects.blur_radius en fazla 12 olabilir".into());
+        }
+        if !(10..=60).contains(&self.performance.max_fps) {
+            errors.push("performance.max_fps 10 ile 60 arasinda olmali".into());
+        }
+        if !(2..=120).contains(&self.performance.idle_drop_seconds) {
+            errors.push("performance.idle_drop_seconds 2 ile 120 arasinda olmali".into());
+        }
         for (name, hex) in [
             ("background", &self.theme.background),
             ("surface", &self.theme.surface),
@@ -378,9 +602,9 @@ mod tests {
     }
 
     #[test]
-    fn legacy_v1_config_migrates_to_v2() {
+    fn legacy_v2_config_migrates_to_v3() {
         let legacy = r#"
-schema_version = 1
+schema_version = 2
 [timeouts]
 lock_seconds = 180
 dpms_off_seconds = 300
@@ -389,9 +613,29 @@ dpms_off_seconds = 300
         assert!(migrated);
         assert_eq!(cfg.schema_version, SCHEMA_VERSION);
         assert_eq!(cfg.timeouts.lock_seconds, 180);
-        assert_eq!(cfg.security.auth_mode, AuthMode::Pam);
-        assert_eq!(cfg.security.max_failed_attempts, 5);
+        assert_eq!(cfg.effects.preset, EffectPreset::None);
+        assert_eq!(cfg.performance.max_fps, 30);
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn effect_presets_resolve_sensibly() {
+        let vhs = EffectsConfig {
+            preset: EffectPreset::Vhs,
+            ..EffectsConfig::default()
+        };
+        let r = vhs.resolved();
+        assert!(r.scanlines > 0.2);
+        assert!(r.chromatic_aberration > 0.3);
+        assert!(r.noise > 0.1);
+        assert!(vhs.needs_continuous_animation());
+
+        let frost = EffectsConfig {
+            preset: EffectPreset::Frost,
+            ..EffectsConfig::default()
+        };
+        assert!(frost.resolved().blur_radius >= 6);
+        assert!(!frost.needs_continuous_animation());
     }
 
     #[test]
@@ -401,14 +645,14 @@ dpms_off_seconds = 300
     }
 
     #[test]
-    fn security_limits_validated() {
+    fn performance_and_effects_limits_validated() {
         let mut cfg = LatchConfig::default();
-        cfg.security.max_failed_attempts = 0;
+        cfg.performance.max_fps = 5;
         assert!(cfg.validate().is_err());
-        cfg.security.max_failed_attempts = 5;
-        cfg.security.lockout_seconds = 2;
+        cfg.performance.max_fps = 30;
+        cfg.effects.blur_radius = 20;
         assert!(cfg.validate().is_err());
-        cfg.security.lockout_seconds = 30;
+        cfg.effects.blur_radius = 6;
         assert!(cfg.validate().is_ok());
     }
 

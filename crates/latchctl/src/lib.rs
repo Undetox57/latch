@@ -107,6 +107,12 @@ enum Commands {
         grace: u64,
         #[arg(long)]
         steel: bool,
+        /// Gecici efekt on ayari (none, crt, vhs, chromatic, frost)
+        #[arg(long)]
+        preset: Option<String>,
+        /// Gecici prosedurel arka plan (off, aurora, grid, starfield, wave)
+        #[arg(long)]
+        backdrop: Option<String>,
         #[arg(long, hide = true)]
         simulate_crash: bool,
     },
@@ -135,7 +141,7 @@ enum Commands {
     Waybar,
 }
 
-fn main() -> ExitCode {
+pub fn run() -> ExitCode {
     let cli = Cli::parse();
 
     match cli.command {
@@ -248,6 +254,25 @@ fn main() -> ExitCode {
             println!(
                 "Olay Kancasi : {} aktif kanca (P2)",
                 cfg.hooks.active_count()
+            );
+            println!(
+                "Gorsel Ruh   : efekt={}, arka plan={}, animasyon={}, glitch={}",
+                cfg.effects.preset.label(),
+                cfg.effects.procedural_backdrop.label(),
+                if cfg.effects.animations_enabled {
+                    "acik"
+                } else {
+                    "kapali"
+                },
+                if cfg.effects.glitch_on_error {
+                    "acik"
+                } else {
+                    "kapali"
+                }
+            );
+            println!(
+                "Dinamik FPS  : {} FPS, {} sn sonra 0 FPS uyku (D2)",
+                cfg.performance.max_fps, cfg.performance.idle_drop_seconds
             );
             println!("Parmak Izi   : {fp}");
             match verify_pretest_state(&cfg, &state_path) {
@@ -391,6 +416,8 @@ fn main() -> ExitCode {
             dev_timeout,
             grace,
             steel,
+            preset,
+            backdrop,
             simulate_crash,
         } => {
             if !steel {
@@ -429,6 +456,12 @@ fn main() -> ExitCode {
             }
             if steel {
                 cmd.arg("--steel");
+            }
+            if let Some(p) = preset {
+                cmd.arg("--preset").arg(p);
+            }
+            if let Some(b) = backdrop {
+                cmd.arg("--backdrop").arg(b);
             }
             if simulate_crash {
                 cmd.arg("--simulate-crash");

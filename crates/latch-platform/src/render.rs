@@ -1,12 +1,15 @@
 use crate::battery::BatteryInfo;
 use crate::bitmap_font::draw_centered_bitmap_text;
+use crate::effects::{
+    FrameFxState, apply_post_effects, blur_pixmap_in_place, render_procedural_backdrop,
+};
 #[cfg(feature = "fonts")]
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
 #[cfg(feature = "wallpaper")]
 use image::RgbaImage;
 #[cfg(feature = "wallpaper")]
 use image::imageops::{FilterType, crop_imm, resize};
-use latch_core::{LatchConfig, ThemeConfig};
+use latch_core::{EffectsConfig, LatchConfig, ProceduralBackdrop, ThemeConfig};
 #[cfg(feature = "fonts")]
 use std::fs;
 #[cfg(any(feature = "wallpaper", feature = "fonts"))]
@@ -25,6 +28,7 @@ pub struct RenderAssets {
     wallpaper: Option<RgbaImage>,
     #[cfg(feature = "fonts")]
     font: Option<FontArc>,
+    default_effects: EffectsConfig,
 }
 
 pub struct FrameView<'a> {
@@ -80,8 +84,6 @@ const DAYS_TR: &[&str] = &[
 
 impl RenderAssets {
     pub fn load(config: &LatchConfig) -> Self {
-        let _ = config;
-
         #[cfg(feature = "wallpaper")]
         let wallpaper = config
             .general
@@ -107,6 +109,7 @@ impl RenderAssets {
             wallpaper,
             #[cfg(feature = "fonts")]
             font,
+            default_effects: config.effects.clone(),
         }
     }
 
@@ -123,36 +126,73 @@ impl RenderAssets {
     }
 
     pub fn build_backdrop(&self, width: u32, height: u32, theme: &ThemeConfig) -> Option<Pixmap> {
+        self.build_backdrop_with_effects(width, height, theme, &self.default_effects, 0.0)
+    }
+
+    pub fn build_backdrop_with_effects(
+        &self,
+        width: u32,
+        height: u32,
+        theme: &ThemeConfig,
+        effects: &EffectsConfig,
+        time_secs: f32,
+    ) -> Option<Pixmap> {
         if width == 0 || height == 0 {
             return None;
         }
 
-        let mut pixmap = Pixmap::new(width, height)?;
-        let bg_rgb = parse_hex_rgb(&theme.background);
+        let resolved = effects.resolved();
 
-        #[cfg(feature = "wallpaper")]
-        if let Some(src) = &self.wallpaper {
-            let scaled = cover_resize(src, width, height);
-            let dim = theme.wallpaper_dim.clamp(0.0, 1.0);
-            let keep = 1.0 - dim;
-            let bg_r = f32::from(bg_rgb[0]) * dim;
-            let bg_g = f32::from(bg_rgb[1]) * dim;
-            let bg_b = f32::from(bg_rgb[2]) * dim;
+        let mut pixmap = if resolved.procedural_backdrop != ProceduralBackdrop::Off {
+            render_procedural_backdrop(
+                width,
+                height,
+                theme,
+                resolved.procedural_backdrop,
+                time_secs,
+            )?
+        } else {
+            let mut pm = Pixmap::new(width, height)?;
+            let bg_rgb = parse_hex_rgb(&theme.background);
 
-            for (src_px, dst_px) in scaled
-                .as_raw()
-                .chunks_exact(4)
-                .zip(pixmap.data_mut().chunks_exact_mut(4))
-            {
-                dst_px[0] = (f32::from(src_px[0]) * keep + bg_r).round() as u8;
-                dst_px[1] = (f32::from(src_px[1]) * keep + bg_g).round() as u8;
-                dst_px[2] = (f32::from(src_px[2]) * keep + bg_b).round() as u8;
-                dst_px[3] = 255;
+            #[cfg(feature = "wallpaper")]
+            if let Some(src) = &self.wallpaper {
+                let scaled = cover_resize(src, width, height);
+                let dim = theme.wallpaper_dim.clamp(0.0, 1.0);
+                let keep = 1.0 - dim;
+                let bg_r = f32::from(bg_rgb[0]) * dim;
+                let bg_g = f32::from(bg_rgb[1]) * dim;
+                let bg_b = f32::from(bg_rgb[2]) * dim;
+
+                for (src_px, dst_px) in scaled
+                    .as_raw()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(pm.data_mut().as_chunks_mut::<4>().0.iter_mut())
+                {
+                    dst_px[0] = (f32::from(src_px[0]) * keep + bg_r).round() as u8;
+                    dst_px[1] = (f32::from(src_px[1]) * keep + bg_g).round() as u8;
+                    dst_px[2] = (f32::from(src_px[2]) * keep + bg_b).round() as u8;
+                    dst_px[3] = 255;
+                }
+                pm
+            } else {
+                pm.fill(Color::from_rgba8(bg_rgb[0], bg_rgb[1], bg_rgb[2], 255));
+                pm
             }
-            return Some(pixmap);
+
+            #[cfg(not(feature = "wallpaper"))]
+            {
+                pm.fill(Color::from_rgba8(bg_rgb[0], bg_rgb[1], bg_rgb[2], 255));
+                pm
+            }
+        };
+
+        if resolved.blur_radius > 0 {
+            blur_pixmap_in_place(&mut pixmap, resolved.blur_radius);
         }
 
-        pixmap.fill(Color::from_rgba8(bg_rgb[0], bg_rgb[1], bg_rgb[2], 255));
         Some(pixmap)
     }
 }
@@ -329,6 +369,19 @@ pub fn render_steel_frame(view: &SteelFrameView<'_>) -> Option<Pixmap> {
 }
 
 pub fn render_lock_frame(assets: &RenderAssets, view: &FrameView<'_>) -> Option<Pixmap> {
+    let mut fx = FrameFxState::static_idle();
+    if view.state == VisualState::Error && assets.default_effects.glitch_on_error {
+        fx.glitch_intensity = 0.42;
+    }
+    render_lock_frame_with_fx(assets, view, &assets.default_effects, &fx)
+}
+
+pub fn render_lock_frame_with_fx(
+    assets: &RenderAssets,
+    view: &FrameView<'_>,
+    effects: &EffectsConfig,
+    fx: &FrameFxState,
+) -> Option<Pixmap> {
     let mut pixmap = view.backdrop.clone();
     let wf = pixmap.width() as f32;
     let hf = pixmap.height() as f32;
@@ -359,7 +412,7 @@ pub fn render_lock_frame(assets: &RenderAssets, view: &FrameView<'_>) -> Option<
 
     let show_clock = hf >= 340.0;
     let clock_block_h = if show_clock { 108.0 } else { 0.0 };
-    let group_top = ((hf - (clock_block_h + card_h)) * 0.5).max(20.0);
+    let group_top = ((hf - (clock_block_h + card_h)) * 0.5).max(20.0) + fx.card_offset_y * 0.5;
 
     if show_clock {
         #[cfg(feature = "fonts")]
@@ -411,12 +464,12 @@ pub fn render_lock_frame(assets: &RenderAssets, view: &FrameView<'_>) -> Option<
         }
     }
 
-    let card_x = (wf - card_w) * 0.5;
-    let card_y = group_top + clock_block_h;
+    let card_x = (wf - card_w) * 0.5 + fx.card_offset_x;
+    let card_y = group_top + clock_block_h + fx.card_offset_y * 0.5;
 
     let status_color = match view.state {
         VisualState::Idle => accent,
-        VisualState::Verifying => text_secondary,
+        VisualState::Verifying => accent,
         VisualState::Error => danger,
     };
 
@@ -500,7 +553,7 @@ pub fn render_lock_frame(assets: &RenderAssets, view: &FrameView<'_>) -> Option<
         fill_path(&mut pixmap, &pill_path, bg_pill);
         let pill_border = match view.state {
             VisualState::Error => danger,
-            VisualState::Verifying => text_secondary,
+            VisualState::Verifying => accent,
             VisualState::Idle if view.dot_count > 0 || view.grace_ratio.is_some() => accent,
             VisualState::Idle => border,
         };
@@ -545,36 +598,45 @@ pub fn render_lock_frame(assets: &RenderAssets, view: &FrameView<'_>) -> Option<
         fill_path(&mut pixmap, &track, border);
     }
 
-    let fill_ratio = match (view.state, view.dev_timeout_ratio, view.grace_ratio) {
-        (VisualState::Error, _, _) => 1.0,
-        (VisualState::Verifying, _, _) => 0.55,
-        (VisualState::Idle, Some(r), _) => r.clamp(0.0, 1.0),
-        (VisualState::Idle, None, Some(g)) => g.clamp(0.0, 1.0),
-        (VisualState::Idle, None, None) => {
-            if view.dot_count > 0 {
-                (view.dot_count as f32 / 12.0).clamp(0.15, 1.0)
-            } else {
-                0.0
-            }
+    if view.state == VisualState::Verifying && fx.verify_pulse > 0.001 {
+        let seg_w = strip_w * 0.34;
+        let travel = strip_w - seg_w;
+        let pos = ((fx.verify_pulse * std::f32::consts::TAU).sin() * 0.5 + 0.5) * travel;
+        if let Some(seg) = rounded_rect(strip_x + pos, strip_y, seg_w, strip_h, 2.0) {
+            fill_path(&mut pixmap, &seg, accent);
         }
-    };
+    } else {
+        let fill_ratio = match (view.state, view.dev_timeout_ratio, view.grace_ratio) {
+            (VisualState::Error, _, _) => 1.0,
+            (VisualState::Verifying, _, _) => 0.55,
+            (VisualState::Idle, Some(r), _) => r.clamp(0.0, 1.0),
+            (VisualState::Idle, None, Some(g)) => g.clamp(0.0, 1.0),
+            (VisualState::Idle, None, None) => {
+                if view.dot_count > 0 {
+                    (view.dot_count as f32 / 12.0).clamp(0.15, 1.0)
+                } else {
+                    0.0
+                }
+            }
+        };
 
-    if fill_ratio > 0.01
-        && let Some(active) = rounded_rect(
-            strip_x,
-            strip_y,
-            (strip_w * fill_ratio).max(6.0),
-            strip_h,
-            2.0,
-        )
-    {
-        fill_path(&mut pixmap, &active, status_color);
+        if fill_ratio > 0.01
+            && let Some(active) = rounded_rect(
+                strip_x,
+                strip_y,
+                (strip_w * fill_ratio).max(6.0),
+                strip_h,
+                2.0,
+            )
+        {
+            fill_path(&mut pixmap, &active, status_color);
+        }
     }
 
     if view.caps_lock {
         let badge_w = 154.0_f32.min(card_w);
         let badge_h = 28.0;
-        let badge_x = (wf - badge_w) * 0.5;
+        let badge_x = (wf - badge_w) * 0.5 + fx.card_offset_x;
         let badge_y = card_y + card_h + 14.0;
         if badge_y + badge_h <= hf - 8.0
             && let Some(badge) =
@@ -589,7 +651,7 @@ pub fn render_lock_frame(assets: &RenderAssets, view: &FrameView<'_>) -> Option<
                     font,
                     "CAPS LOCK AÇIK",
                     12.5,
-                    wf * 0.5,
+                    badge_x + badge_w * 0.5,
                     badge_y + 18.5,
                     accent_rgb,
                     0.96,
@@ -599,7 +661,7 @@ pub fn render_lock_frame(assets: &RenderAssets, view: &FrameView<'_>) -> Option<
                     &mut pixmap,
                     "CAPS LOCK ACIK",
                     1,
-                    wf * 0.5,
+                    badge_x + badge_w * 0.5,
                     badge_y + 10.0,
                     accent_rgb,
                 );
@@ -609,12 +671,14 @@ pub fn render_lock_frame(assets: &RenderAssets, view: &FrameView<'_>) -> Option<
                 &mut pixmap,
                 "CAPS LOCK ACIK",
                 1,
-                wf * 0.5,
+                badge_x + badge_w * 0.5,
                 badge_y + 10.0,
                 accent_rgb,
             );
         }
     }
+
+    apply_post_effects(&mut pixmap, effects, view.theme, fx);
 
     Some(pixmap)
 }

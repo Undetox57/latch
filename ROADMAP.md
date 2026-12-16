@@ -25,19 +25,19 @@
 ## G — Görünüş, Ses ve Deneyim (G1–G11)
 - [ ] **G1** — Derinlik Maskesi (saat/widget'ları duvar kağıdı ön planının arkasına alma)
 - [ ] **G2** — Görünmez Giriş Yöntemleri (duvar kağıdında gizli tıklama noktaları, gizli kısayollar)
-- [ ] **G3** — Duruma Tepki Veren Efektler (VHS, CRT, renk sapması, blur, hata glitch'i)
-- [ ] **G4** — Açılış / Geçiş Animasyonları
+- [x] **G3** — Duruma Tepki Veren Efektler (VHS, CRT, renk sapması, blur, hata glitch'i)
+- [x] **G4** — Açılış / Geçiş Animasyonları
 - [ ] **G5** — İşitsel Özelleştirme (mekanik klavye, kasa kadranı, retro hata sesleri)
 - [ ] **G6** — Kamufle Modu (sahte Windows güncellemesi, sahte terminal, arıza ekranı)
 - [ ] **G7** — Mekanik / İnteraktif Kilit Widget'ları (çelik kasa kadranı, piyano tuşları, desen, ritim)
 - [ ] **G8** — Koşula Göre Tema Geçişi (saat, pil, ağ durumuna göre otomatik geçiş)
 - [ ] **G9** — Profil Tabanlı Tema Geçişi (ev, ofis, gece, oyun)
 - [ ] **G10** — Masa Saati / Ambient Modu
-- [ ] **G11** — Prosedürel Canlı Arka Planlar
+- [x] **G11** — Prosedürel Canlı Arka Planlar
 
 ## D — Donanım, Performans ve Fiziksel Dünya (D1–D7)
 - [ ] **D1** — Patates PC Performans Radarı (canlı RAM/CPU/GPU bütçesi)
-- [ ] **D2** — Akıllı Uyku / Dinamik FPS Düşürme
+- [x] **D2** — Akıllı Uyku / Dinamik FPS Düşürme
 - [ ] **D3** — Çoklu Monitör Seçenekleri (ana/yan ekran ayrı görünüm ve karartma)
 - [ ] **D4** — Fiziksel Anahtar (USB) ile Kilit Açma / Kilitleme
 - [ ] **D5** — Oyun Kolu (Gamepad) ile Kilit Açma
@@ -54,7 +54,7 @@
 ## E — Editörün Derin Güçleri (E1–E8)
 - [x] **E1** — Canlı Önizleme (gerçek kilit çizim motoruyla anlık önizleme)
 - [x] **E2** — Hatalı Giriş / Güvenlik Olay Günlüğü (`audit.log` ve `latch log`)
-- [ ] **E3** — Geri Alma (Undo / Redo)
+- [x] **E3** — Geri Alma (Undo / Redo)
 - [ ] **E4** — Her Şeyi Her Şeye Bağlama (Data Binding)
 - [ ] **E5** — Görsel Düğüm (Node) Mantık Editörü
 - [ ] **E6** — Çözünürlük Bağımsız Akıllı Çapalama (Responsive Anchors)

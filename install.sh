@@ -41,5 +41,5 @@ if [ ! -f "$CFG_PATH" ]; then
 fi
 
 echo ""
-echo "Kurulum tamamlandi (v0.5.0 moduler omurga):"
+echo "Kurulum tamamlandi (moduler omurga):"
 echo "  latch, latchctl, latch-lock, latch-watchdog, latch-editor"

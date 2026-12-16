@@ -1,12 +1,13 @@
 use crate::auth_worker::{AuthOutcome, authenticate_isolated};
-use latch_core::LatchConfig;
 use latch_core::audit::{append_audit_event, default_audit_path};
 use latch_core::auth::current_username;
+use latch_core::{LatchConfig, ProceduralBackdrop};
 use latch_platform::battery::{BatteryInfo, read_battery_info};
+use latch_platform::effects::FrameFxState;
 use latch_platform::hooks::spawn_hook;
 use latch_platform::render::{
-    FrameView, RenderAssets, SteelFrameView, VisualState, current_minute_key, render_lock_frame,
-    render_steel_frame,
+    FrameView, RenderAssets, SteelFrameView, VisualState, current_minute_key,
+    render_lock_frame_with_fx, render_steel_frame,
 };
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
@@ -36,6 +37,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tiny_skia::Pixmap;
 use zeroize::Zeroize;
+
+const FADE_IN_SECS: f32 = 0.28;
+const SHAKE_SECS: f32 = 0.42;
+const GLITCH_SECS: f32 = 0.55;
 
 pub struct LockOptions {
     pub dev_timeout_secs: Option<u64>,
@@ -85,6 +90,13 @@ struct LatchApp {
     last_minute: (i32, i32),
     battery: Option<BatteryInfo>,
     last_battery_check: Instant,
+
+    started_at: Instant,
+    last_activity: Instant,
+    last_frame_at: Instant,
+    glitch_started: Option<Instant>,
+    verify_started: Option<Instant>,
+
     dirty: bool,
     should_exit: bool,
     exit_error: Option<String>,
@@ -143,6 +155,11 @@ pub fn run_lock(config: LatchConfig, options: LockOptions) -> Result<(), String>
         last_minute: current_minute_key(),
         battery: (!options.steel_mode).then(read_battery_info).flatten(),
         last_battery_check: now,
+        started_at: now,
+        last_activity: now,
+        last_frame_at: now.checked_sub(Duration::from_secs(1)).unwrap_or(now),
+        glitch_started: None,
+        verify_started: None,
         dirty: false,
         should_exit: false,
         exit_error: None,
@@ -164,9 +181,11 @@ pub fn run_lock(config: LatchConfig, options: LockOptions) -> Result<(), String>
             "LOCK_START"
         },
         &format!(
-            "user={} mode={} grace={}s",
+            "user={} mode={} preset={} backdrop={} grace={}s",
             app.username,
             app.config.security.auth_mode.as_str(),
+            app.config.effects.preset.as_str(),
+            app.config.effects.procedural_backdrop.as_str(),
             options.grace_secs
         ),
     );
@@ -191,11 +210,13 @@ pub fn run_lock(config: LatchConfig, options: LockOptions) -> Result<(), String>
 
         if app.dirty {
             app.redraw_all();
+            app.last_frame_at = Instant::now();
             app.dirty = false;
         }
 
         let _ = event_queue.flush();
 
+        let poll_ms = app.next_poll_timeout_ms();
         if let Some(guard) = event_queue.prepare_read() {
             let fd = guard.connection_fd().as_raw_fd();
             let mut pfd = libc::pollfd {
@@ -203,7 +224,7 @@ pub fn run_lock(config: LatchConfig, options: LockOptions) -> Result<(), String>
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let ready = unsafe { libc::poll(&mut pfd, 1, 50) };
+            let ready = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
             if ready > 0 && (pfd.revents & libc::POLLIN) != 0 {
                 let _ = guard.read();
             } else {
@@ -236,6 +257,109 @@ impl LatchApp {
         envs.push(("LATCH_USER", &self.username));
         envs.extend_from_slice(extra_envs);
         spawn_hook(command.as_deref(), &envs);
+    }
+
+    fn mark_activity(&mut self) {
+        self.last_activity = Instant::now();
+    }
+
+    fn frame_interval(&self) -> Duration {
+        let fps = self.config.performance.max_fps.clamp(10, 60);
+        Duration::from_millis((1000 / u64::from(fps)).max(16))
+    }
+
+    fn battery_throttled(&self) -> bool {
+        self.config.performance.battery_saver_effects
+            && self.battery.is_some_and(|b| !b.charging && b.percent <= 25)
+    }
+
+    fn in_burst_animation(&self) -> bool {
+        if self.steel_mode {
+            return self.dev_timeout.is_some();
+        }
+        let fade_active = self.config.effects.animations_enabled
+            && self.started_at.elapsed().as_secs_f32() < FADE_IN_SECS + 0.04;
+        let glitch_active = self
+            .glitch_started
+            .is_some_and(|t| t.elapsed().as_secs_f32() < GLITCH_SECS + 0.04);
+        let verify_active = self.config.effects.animations_enabled && self.verify_started.is_some();
+        fade_active || glitch_active || verify_active || self.dev_timeout.is_some()
+    }
+
+    fn in_ambient_animation(&self) -> bool {
+        if self.steel_mode || self.battery_throttled() {
+            return false;
+        }
+        if !self.config.effects.needs_continuous_animation() {
+            return false;
+        }
+        let drop_after = Duration::from_secs(self.config.performance.idle_drop_seconds);
+        self.last_activity.elapsed() < drop_after
+    }
+
+    /// D2: Etkinlik yoksa 0 FPS olay tabanli uykuya dusen akilli bekleme suresi.
+    fn next_poll_timeout_ms(&self) -> i32 {
+        if self.in_burst_animation() {
+            return self.frame_interval().as_millis().min(50) as i32;
+        }
+        if self.grace.is_some() {
+            return 80;
+        }
+        if self.in_ambient_animation() {
+            return self.frame_interval().as_millis().clamp(83, 120) as i32;
+        }
+        250
+    }
+
+    fn current_fx_state(&self) -> FrameFxState {
+        if self.steel_mode {
+            return FrameFxState::static_idle();
+        }
+
+        let time_secs = self.started_at.elapsed().as_secs_f32();
+        let anim_on = self.config.effects.animations_enabled;
+
+        let fade_alpha = if anim_on {
+            let t = (time_secs / FADE_IN_SECS).clamp(0.0, 1.0);
+            1.0 - (1.0 - t).powi(3)
+        } else {
+            1.0
+        };
+        let card_offset_y = (1.0 - fade_alpha) * 18.0;
+
+        let (card_offset_x, glitch_intensity) = if let Some(started) = self.glitch_started {
+            let gt = started.elapsed().as_secs_f32();
+            let shake = if anim_on && gt < SHAKE_SECS {
+                let decay = (1.0 - gt / SHAKE_SECS).powi(2);
+                (gt * 48.0).sin() * decay * 14.0
+            } else {
+                0.0
+            };
+            let glitch = if self.config.effects.glitch_on_error && gt < GLITCH_SECS {
+                (1.0 - gt / GLITCH_SECS).powf(1.35)
+            } else {
+                0.0
+            };
+            (shake, glitch)
+        } else {
+            (0.0, 0.0)
+        };
+
+        let verify_pulse = if anim_on {
+            self.verify_started
+                .map_or(0.0, |t| t.elapsed().as_secs_f32() * 1.15)
+        } else {
+            0.0
+        };
+
+        FrameFxState {
+            time_secs,
+            fade_alpha,
+            card_offset_x,
+            card_offset_y,
+            glitch_intensity,
+            verify_pulse,
+        }
     }
 
     fn attach_output(&mut self, qh: &QueueHandle<Self>, output: &wl_output::WlOutput) -> bool {
@@ -309,6 +433,10 @@ impl LatchApp {
 
     fn record_auth_failure(&mut self) {
         self.password.zeroize();
+        self.verify_started = None;
+        self.glitch_started = Some(Instant::now());
+        self.mark_activity();
+
         let max_attempts = self.config.security.max_failed_attempts.max(1);
         self.failed_attempts = self.failed_attempts.saturating_add(1);
         self.visual_state = VisualState::Error;
@@ -364,6 +492,7 @@ impl LatchApp {
             match rx.try_recv() {
                 Ok(Ok(AuthOutcome::Pam(service))) => {
                     self.auth_rx = None;
+                    self.verify_started = None;
                     self.failed_attempts = 0;
                     self.lockout_wave = 0;
                     self.lockout_until = None;
@@ -373,6 +502,7 @@ impl LatchApp {
                 }
                 Ok(Ok(AuthOutcome::Vault)) => {
                     self.auth_rx = None;
+                    self.verify_started = None;
                     self.failed_attempts = 0;
                     self.lockout_wave = 0;
                     self.lockout_until = None;
@@ -382,6 +512,7 @@ impl LatchApp {
                 }
                 Ok(Ok(AuthOutcome::Recovery { remaining })) => {
                     self.auth_rx = None;
+                    self.verify_started = None;
                     self.failed_attempts = 0;
                     self.lockout_wave = 0;
                     self.lockout_until = None;
@@ -391,6 +522,7 @@ impl LatchApp {
                 }
                 Ok(Ok(AuthOutcome::Duress)) => {
                     self.auth_rx = None;
+                    self.verify_started = None;
                     self.failed_attempts = 0;
                     self.lockout_wave = 0;
                     self.lockout_until = None;
@@ -408,6 +540,13 @@ impl LatchApp {
                 }
                 Err(TryRecvError::Empty) => {}
             }
+        }
+
+        if let Some(started) = self.glitch_started
+            && started.elapsed().as_secs_f32() >= GLITCH_SECS + 0.05
+        {
+            self.glitch_started = None;
+            self.dirty = true;
         }
 
         if let Some(until) = self.lockout_until {
@@ -461,12 +600,22 @@ impl LatchApp {
             }
         }
 
-        if let Some((started, total)) = self.dev_timeout {
-            if started.elapsed() >= total {
-                eprintln!("Gelistirme zaman asimi doldu; kilit guvenli sekilde aciliyor.");
-                self.audit("UNLOCK_DEV", "dev_timeout");
-                self.unlock_and_exit(conn, true);
-            } else {
+        if let Some((started, total)) = self.dev_timeout
+            && started.elapsed() >= total
+        {
+            eprintln!("Gelistirme zaman asimi doldu; kilit guvenli sekilde aciliyor.");
+            self.audit("UNLOCK_DEV", "dev_timeout");
+            self.unlock_and_exit(conn, true);
+            return;
+        }
+
+        if self.in_burst_animation() {
+            if self.last_frame_at.elapsed() >= self.frame_interval() {
+                self.dirty = true;
+            }
+        } else if self.in_ambient_animation() {
+            let ambient_interval = self.frame_interval().max(Duration::from_millis(83));
+            if self.last_frame_at.elapsed() >= ambient_interval {
                 self.dirty = true;
             }
         }
@@ -476,6 +625,7 @@ impl LatchApp {
         if self.auth_rx.is_some() || self.lockout_until.is_some() || self.password.is_empty() {
             return;
         }
+        self.mark_activity();
         let mut candidate = std::mem::take(&mut self.password);
         let service = self.config.general.pam_service.clone();
         let auth_mode = self.config.security.auth_mode;
@@ -483,6 +633,7 @@ impl LatchApp {
         let (tx, rx) = mpsc::channel();
 
         self.auth_rx = Some(rx);
+        self.verify_started = Some(Instant::now());
         self.visual_state = VisualState::Verifying;
         self.error_until = None;
         self.dirty = true;
@@ -517,6 +668,10 @@ impl LatchApp {
         let ratio = self.dev_timeout_ratio();
         let grace_ratio = self.grace_ratio();
         let status_override = self.build_status_override();
+        let fx = self.current_fx_state();
+        let animate_procedural = !self.steel_mode
+            && self.config.effects.procedural_backdrop != ProceduralBackdrop::Off
+            && (self.in_ambient_animation() || self.in_burst_animation());
 
         for entry in &mut self.surfaces {
             if !entry.configured || entry.width == 0 || entry.height == 0 {
@@ -536,13 +691,19 @@ impl LatchApp {
                 };
                 render_steel_frame(&view)
             } else if let Some(assets) = &self.assets {
-                let needs_backdrop = entry
-                    .backdrop
-                    .as_ref()
-                    .is_none_or(|b| b.width() != entry.width || b.height() != entry.height);
+                let needs_backdrop = animate_procedural
+                    || entry
+                        .backdrop
+                        .as_ref()
+                        .is_none_or(|b| b.width() != entry.width || b.height() != entry.height);
                 if needs_backdrop {
-                    entry.backdrop =
-                        assets.build_backdrop(entry.width, entry.height, &self.config.theme);
+                    entry.backdrop = assets.build_backdrop_with_effects(
+                        entry.width,
+                        entry.height,
+                        &self.config.theme,
+                        &self.config.effects,
+                        fx.time_secs,
+                    );
                 }
 
                 let Some(backdrop) = entry.backdrop.as_ref() else {
@@ -561,7 +722,7 @@ impl LatchApp {
                     grace_ratio,
                     status_override: status_override.as_deref(),
                 };
-                render_lock_frame(assets, &view)
+                render_lock_frame_with_fx(assets, &view, &self.config.effects, &fx)
             } else {
                 None
             };
@@ -582,8 +743,10 @@ impl LatchApp {
 
             for (src, dst) in pixmap
                 .data()
-                .chunks_exact(4)
-                .zip(canvas.chunks_exact_mut(4))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(canvas.as_chunks_mut::<4>().0.iter_mut())
             {
                 dst[0] = src[2];
                 dst[1] = src[1];
@@ -759,6 +922,9 @@ impl PointerHandler for LatchApp {
         _pointer: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
+        if !events.is_empty() {
+            self.mark_activity();
+        }
         if self.grace.is_none() {
             return;
         }
@@ -783,12 +949,10 @@ impl PointerHandler for LatchApp {
                         self.pointer_anchor = Some(event.position);
                     }
                 }
-                PointerEventKind::Press { .. } => {
-                    if self.can_grace_unlock(250) {
-                        self.audit("UNLOCK_GRACE", "pointer_click");
-                        self.unlock_and_exit(conn, true);
-                        return;
-                    }
+                PointerEventKind::Press { .. } if self.can_grace_unlock(250) => {
+                    self.audit("UNLOCK_GRACE", "pointer_click");
+                    self.unlock_and_exit(conn, true);
+                    return;
                 }
                 _ => {}
             }
@@ -827,6 +991,8 @@ impl KeyboardHandler for LatchApp {
         _serial: u32,
         event: KeyEvent,
     ) {
+        self.mark_activity();
+
         if self.can_grace_unlock(250) {
             self.audit("UNLOCK_GRACE", "key_press");
             self.unlock_and_exit(conn, true);
@@ -900,6 +1066,7 @@ impl KeyboardHandler for LatchApp {
         let caps_changed = self.modifiers.caps_lock != modifiers.caps_lock;
         self.modifiers = modifiers;
         if caps_changed {
+            self.mark_activity();
             self.dirty = true;
         }
     }

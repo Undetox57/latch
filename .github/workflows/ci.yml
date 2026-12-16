@@ -25,7 +25,7 @@ jobs:
       - name: Format, clippy, T2 diyet kontrolu, test ve release derlemesi
         run: |
           cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets
+          cargo clippy --workspace --all-targets -- -D warnings
           cargo check -p latch-lock --no-default-features
           cargo test --workspace
           cargo build --release --workspace

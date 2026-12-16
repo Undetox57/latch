@@ -1,9 +1,10 @@
-use latch_core::LatchConfig;
 use latch_core::auth::{authenticate_current_user, current_username};
+use latch_core::{EffectPreset, LatchConfig, ProceduralBackdrop};
 use latch_platform::battery::{BatteryInfo, read_battery_info};
+use latch_platform::effects::FrameFxState;
 use latch_platform::render::{
     FrameView, RenderAssets, VisualState, draw_centered_text, draw_left_text, draw_right_text,
-    fill_path, parse_hex, parse_hex_rgb, render_lock_frame, rounded_rect, stroke_path,
+    fill_path, parse_hex, parse_hex_rgb, render_lock_frame_with_fx, rounded_rect, stroke_path,
 };
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
@@ -41,7 +42,7 @@ use zeroize::Zeroize;
 
 pub enum EditorOutcome {
     Approved {
-        config: LatchConfig,
+        config: Box<LatchConfig>,
         pam_service: String,
     },
     Cancelled,
@@ -62,6 +63,33 @@ impl Rect {
 
     fn contains(&self, px: f32, py: f32) -> bool {
         px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorTab {
+    Theme,
+    Effects,
+    System,
+}
+
+impl EditorTab {
+    const ALL: [EditorTab; 3] = [EditorTab::Theme, EditorTab::Effects, EditorTab::System];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Theme => "Tema",
+            Self::Effects => "Efektler",
+            Self::System => "Sistem",
+        }
+    }
+
+    fn row_count(self) -> usize {
+        match self {
+            Self::Theme => 7,
+            Self::Effects => 9,
+            Self::System => 9,
+        }
     }
 }
 
@@ -207,13 +235,14 @@ impl PretestModal {
     }
 }
 
-const ITEM_COUNT: usize = 13;
+const MAX_ROWS: usize = 9;
+const MAX_HISTORY: usize = 64;
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 
 struct EditorApp {
     registry_state: RegistryState,
-    compositor_state: CompositorState,
+    _compositor_state: CompositorState,
     output_state: OutputState,
     shm: Shm,
     seat_state: SeatState,
@@ -228,6 +257,8 @@ struct EditorApp {
     configured: bool,
 
     config: LatchConfig,
+    undo_stack: Vec<LatchConfig>,
+    redo_stack: Vec<LatchConfig>,
     assets: RenderAssets,
     wallpapers: Vec<Option<PathBuf>>,
     username: String,
@@ -235,10 +266,15 @@ struct EditorApp {
     preview_backdrop: Option<Pixmap>,
     backdrop_dirty: bool,
 
+    active_tab: EditorTab,
     selected: usize,
     preview_mode: PreviewMode,
+    started_at: Instant,
+    last_preview_tick: Instant,
+
     pointer_pos: (f32, f32),
-    row_rects: [Rect; ITEM_COUNT],
+    tab_rects: [Rect; 3],
+    row_rects: [Rect; MAX_ROWS],
     btn_save: Rect,
     btn_reset: Rect,
     btn_cancel: Rect,
@@ -275,12 +311,13 @@ pub fn run_editor(initial_config: LatchConfig) -> Result<EditorOutcome, String> 
     let window = xdg_shell.create_window(wl_surface, WindowDecorations::RequestServer, &qh);
     window.set_title("Latch Editör");
     window.set_app_id("latch-editor");
-    window.set_min_size(Some((840, 600)));
+    window.set_min_size(Some((860, 600)));
     window.commit();
 
+    let now = Instant::now();
     let mut app = EditorApp {
         registry_state: RegistryState::new(&globals),
-        compositor_state,
+        _compositor_state: compositor_state,
         output_state: OutputState::new(&globals, &qh),
         shm,
         seat_state: SeatState::new(&globals, &qh),
@@ -289,20 +326,26 @@ pub fn run_editor(initial_config: LatchConfig) -> Result<EditorOutcome, String> 
         keyboard: None,
         pointer: None,
         modifiers: Modifiers::default(),
-        width: 1020,
-        height: 690,
+        width: 1040,
+        height: 680,
         configured: false,
         config: initial_config,
+        undo_stack: Vec::new(),
+        redo_stack: Vec::new(),
         assets,
         wallpapers,
         username,
         battery: read_battery_info(),
         preview_backdrop: None,
         backdrop_dirty: true,
+        active_tab: EditorTab::Theme,
         selected: 0,
         preview_mode: PreviewMode::Typing,
+        started_at: now,
+        last_preview_tick: now,
         pointer_pos: (-1.0, -1.0),
-        row_rects: [Rect::default(); ITEM_COUNT],
+        tab_rects: [Rect::default(); 3],
+        row_rects: [Rect::default(); MAX_ROWS],
         btn_save: Rect::default(),
         btn_reset: Rect::default(),
         btn_cancel: Rect::default(),
@@ -334,6 +377,11 @@ pub fn run_editor(initial_config: LatchConfig) -> Result<EditorOutcome, String> 
 
         let _ = event_queue.flush();
 
+        let poll_ms = if app.needs_live_preview_tick() {
+            40
+        } else {
+            80
+        };
         if let Some(guard) = event_queue.prepare_read() {
             let fd = guard.connection_fd().as_raw_fd();
             let mut pfd = libc::pollfd {
@@ -341,7 +389,7 @@ pub fn run_editor(initial_config: LatchConfig) -> Result<EditorOutcome, String> 
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let ready = unsafe { libc::poll(&mut pfd, 1, 50) };
+            let ready = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
             if ready > 0 {
                 if (pfd.revents & (libc::POLLERR | libc::POLLHUP)) != 0 {
                     drop(guard);
@@ -369,7 +417,7 @@ pub fn run_editor(initial_config: LatchConfig) -> Result<EditorOutcome, String> 
 
     if let Some(pam_service) = app.approved_service {
         Ok(EditorOutcome::Approved {
-            config: app.config,
+            config: Box::new(app.config),
             pam_service,
         })
     } else {
@@ -378,6 +426,98 @@ pub fn run_editor(initial_config: LatchConfig) -> Result<EditorOutcome, String> 
 }
 
 impl EditorApp {
+    fn needs_live_preview_tick(&self) -> bool {
+        if self.modal.is_some() {
+            return false;
+        }
+        let error_anim = self.preview_mode == PreviewMode::Error
+            && (self.config.effects.glitch_on_error || self.config.effects.animations_enabled);
+        let verify_anim =
+            self.preview_mode == PreviewMode::Verifying && self.config.effects.animations_enabled;
+        self.config.effects.needs_continuous_animation() || error_anim || verify_anim
+    }
+
+    fn current_preview_fx(&self) -> FrameFxState {
+        let t = self.started_at.elapsed().as_secs_f32();
+        let mut fx = FrameFxState {
+            time_secs: t,
+            ..FrameFxState::static_idle()
+        };
+
+        if self.preview_mode == PreviewMode::Error {
+            if self.config.effects.glitch_on_error {
+                fx.glitch_intensity = 0.42 + (t * 6.5).sin().abs() * 0.36;
+            }
+            if self.config.effects.animations_enabled {
+                fx.card_offset_x = (t * 26.0).sin() * 4.5;
+            }
+        } else if self.preview_mode == PreviewMode::Verifying
+            && self.config.effects.animations_enabled
+        {
+            fx.verify_pulse = t * 1.15;
+        }
+
+        fx
+    }
+
+    fn push_undo_snapshot(&mut self) {
+        if self.undo_stack.len() >= MAX_HISTORY {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(self.config.clone());
+        self.redo_stack.clear();
+    }
+
+    fn undo(&mut self) {
+        let Some(prev) = self.undo_stack.pop() else {
+            return;
+        };
+        let prev_wp = self.config.general.wallpaper.clone();
+        self.redo_stack
+            .push(std::mem::replace(&mut self.config, prev));
+        if self.config.general.wallpaper != prev_wp {
+            self.assets
+                .reload_wallpaper(self.config.general.wallpaper.as_deref());
+        }
+        self.backdrop_dirty = true;
+        self.dirty = true;
+    }
+
+    fn redo(&mut self) {
+        let Some(next) = self.redo_stack.pop() else {
+            return;
+        };
+        let prev_wp = self.config.general.wallpaper.clone();
+        self.undo_stack
+            .push(std::mem::replace(&mut self.config, next));
+        if self.config.general.wallpaper != prev_wp {
+            self.assets
+                .reload_wallpaper(self.config.general.wallpaper.as_deref());
+        }
+        self.backdrop_dirty = true;
+        self.dirty = true;
+    }
+
+    fn switch_tab(&mut self, tab: EditorTab) {
+        if self.active_tab != tab {
+            self.active_tab = tab;
+            self.selected = self.selected.min(tab.row_count().saturating_sub(1));
+            self.dirty = true;
+        }
+    }
+
+    fn materialize_effect_preset(&mut self) {
+        if self.config.effects.preset != EffectPreset::None {
+            let r = self.config.effects.resolved();
+            self.config.effects.preset = EffectPreset::None;
+            self.config.effects.scanlines = r.scanlines;
+            self.config.effects.chromatic_aberration = r.chromatic_aberration;
+            self.config.effects.noise = r.noise;
+            self.config.effects.vignette = r.vignette;
+            self.config.effects.blur_radius = r.blur_radius;
+        }
+    }
+
     fn tick(&mut self) {
         let mut approved = None;
         let mut changed = false;
@@ -415,7 +555,15 @@ impl EditorApp {
         if let Some(service) = approved {
             self.approved_service = Some(service);
             self.should_exit = true;
-        } else if changed {
+            return;
+        }
+
+        if changed {
+            self.dirty = true;
+        } else if self.needs_live_preview_tick()
+            && self.last_preview_tick.elapsed() >= Duration::from_millis(75)
+        {
+            self.last_preview_tick = Instant::now();
             self.dirty = true;
         }
     }
@@ -460,6 +608,7 @@ impl EditorApp {
     }
 
     fn reset_defaults(&mut self) {
+        self.push_undo_snapshot();
         self.config = LatchConfig::default();
         self.assets
             .reload_wallpaper(self.config.general.wallpaper.as_deref());
@@ -496,13 +645,17 @@ impl EditorApp {
     }
 
     fn adjust_selected(&mut self, delta: isize) {
-        match self.selected {
-            0 => {
+        if !(self.active_tab == EditorTab::Theme && self.selected == 6) {
+            self.push_undo_snapshot();
+        }
+
+        match (self.active_tab, self.selected) {
+            (EditorTab::Theme, 0) => {
                 let current = self.active_preset_index().unwrap_or(0);
                 let next = (current as isize + delta).rem_euclid(PRESETS.len() as isize) as usize;
                 self.apply_preset(next);
             }
-            1 => {
+            (EditorTab::Theme, 1) => {
                 if !self.wallpapers.is_empty() {
                     let cur = self.active_wallpaper_index();
                     let next =
@@ -513,26 +666,78 @@ impl EditorApp {
                     self.backdrop_dirty = true;
                 }
             }
-            2 => {
+            (EditorTab::Theme, 2) => {
                 let next =
                     (self.config.theme.background_opacity + delta as f32 * 0.02).clamp(0.50, 1.00);
                 self.config.theme.background_opacity = (next * 100.0).round() / 100.0;
             }
-            3 => {
+            (EditorTab::Theme, 3) => {
                 let next =
                     (self.config.theme.wallpaper_dim + delta as f32 * 0.05).clamp(0.00, 0.90);
                 self.config.theme.wallpaper_dim = (next * 100.0).round() / 100.0;
                 self.backdrop_dirty = true;
             }
-            4 => {
+            (EditorTab::Theme, 4) => {
                 self.config.theme.radius_outer =
                     (self.config.theme.radius_outer + delta as f32 * 2.0).clamp(0.0, 28.0);
             }
-            5 => {
+            (EditorTab::Theme, 5) => {
                 self.config.theme.radius_inner =
                     (self.config.theme.radius_inner + delta as f32 * 2.0).clamp(0.0, 20.0);
             }
-            6 => {
+            (EditorTab::Theme, 6) => {
+                self.preview_mode = self.preview_mode.step(delta);
+            }
+
+            (EditorTab::Effects, 0) => {
+                self.config.effects.preset = self.config.effects.preset.step(delta);
+                self.config.effects.scanlines = 0.0;
+                self.config.effects.chromatic_aberration = 0.0;
+                self.config.effects.noise = 0.0;
+                self.config.effects.vignette = 0.18;
+                self.config.effects.blur_radius = 0;
+                self.backdrop_dirty = true;
+            }
+            (EditorTab::Effects, 1) => {
+                self.config.effects.procedural_backdrop =
+                    self.config.effects.procedural_backdrop.step(delta);
+                self.backdrop_dirty = true;
+            }
+            (EditorTab::Effects, 2) => {
+                self.materialize_effect_preset();
+                let next = (self.config.effects.scanlines + delta as f32 * 0.10).clamp(0.0, 1.0);
+                self.config.effects.scanlines = (next * 100.0).round() / 100.0;
+            }
+            (EditorTab::Effects, 3) => {
+                self.materialize_effect_preset();
+                let next = (self.config.effects.chromatic_aberration + delta as f32 * 0.10)
+                    .clamp(0.0, 1.0);
+                self.config.effects.chromatic_aberration = (next * 100.0).round() / 100.0;
+            }
+            (EditorTab::Effects, 4) => {
+                self.materialize_effect_preset();
+                let next = (self.config.effects.noise + delta as f32 * 0.08).clamp(0.0, 1.0);
+                self.config.effects.noise = (next * 100.0).round() / 100.0;
+            }
+            (EditorTab::Effects, 5) => {
+                self.materialize_effect_preset();
+                let next = (self.config.effects.vignette + delta as f32 * 0.10).clamp(0.0, 1.0);
+                self.config.effects.vignette = (next * 100.0).round() / 100.0;
+            }
+            (EditorTab::Effects, 6) => {
+                self.materialize_effect_preset();
+                let cur = i32::from(self.config.effects.blur_radius);
+                self.config.effects.blur_radius = (cur + delta as i32 * 2).clamp(0, 12) as u8;
+                self.backdrop_dirty = true;
+            }
+            (EditorTab::Effects, 7) => {
+                self.config.effects.glitch_on_error = !self.config.effects.glitch_on_error;
+            }
+            (EditorTab::Effects, 8) => {
+                self.config.effects.animations_enabled = !self.config.effects.animations_enabled;
+            }
+
+            (EditorTab::System, 0) => {
                 let cur = self.config.timeouts.lock_seconds as i64;
                 let next = (cur + delta as i64 * 30).clamp(60, 1800) as u64;
                 self.config.timeouts.lock_seconds = next;
@@ -540,29 +745,40 @@ impl EditorApp {
                     self.config.timeouts.dpms_off_seconds = next + 30;
                 }
             }
-            7 => {
+            (EditorTab::System, 1) => {
                 let min_dpms = self.config.timeouts.lock_seconds + 30;
                 let cur = self.config.timeouts.dpms_off_seconds as i64;
                 let next = (cur + delta as i64 * 30).clamp(min_dpms as i64, 3600) as u64;
                 self.config.timeouts.dpms_off_seconds = next;
             }
-            8 => {
+            (EditorTab::System, 2) => {
                 let cur = self.config.timeouts.grace_seconds as i64;
                 let next = (cur + delta as i64 * 5).clamp(0, 30) as u64;
                 self.config.timeouts.grace_seconds = next;
             }
-            9 => {
+            (EditorTab::System, 3) => {
                 self.config.timeouts.lock_before_sleep = !self.config.timeouts.lock_before_sleep;
             }
-            10 => {
+            (EditorTab::System, 4) => {
                 self.config.security.auth_mode = self.config.security.auth_mode.step(delta);
             }
-            11 => {
+            (EditorTab::System, 5) => {
                 let cur = self.config.security.max_failed_attempts as i64;
                 self.config.security.max_failed_attempts = (cur + delta as i64).clamp(2, 10) as u32;
             }
-            12 => {
-                self.preview_mode = self.preview_mode.step(delta);
+            (EditorTab::System, 6) => {
+                let cur = self.config.security.lockout_seconds as i64;
+                self.config.security.lockout_seconds =
+                    (cur + delta as i64 * 5).clamp(5, 120) as u64;
+            }
+            (EditorTab::System, 7) => {
+                let cur = self.config.performance.max_fps as i64;
+                self.config.performance.max_fps = (cur + delta as i64 * 5).clamp(10, 60) as u32;
+            }
+            (EditorTab::System, 8) => {
+                let cur = self.config.performance.idle_drop_seconds as i64;
+                self.config.performance.idle_drop_seconds =
+                    (cur + delta as i64 * 2).clamp(2, 30) as u64;
             }
             _ => {}
         }
@@ -570,15 +786,16 @@ impl EditorApp {
     }
 
     fn row_label_value(&self, index: usize) -> (&'static str, String) {
-        match index {
-            0 => {
+        let resolved_fx = self.config.effects.resolved();
+        match (self.active_tab, index) {
+            (EditorTab::Theme, 0) => {
                 let name = self
                     .active_preset_index()
                     .map(|i| PRESETS[i].name)
                     .unwrap_or("Özel");
                 ("Renk Paleti", name.to_owned())
             }
-            1 => {
+            (EditorTab::Theme, 1) => {
                 let label = match self.config.general.wallpaper.as_deref() {
                     Some(path) => path
                         .file_name()
@@ -589,37 +806,100 @@ impl EditorApp {
                 };
                 ("Duvar Kağıdı", label)
             }
-            2 => (
+            (EditorTab::Theme, 2) => (
                 "Kart Opaklığı",
                 format!(
                     "{}%",
                     (self.config.theme.background_opacity * 100.0).round() as u32
                 ),
             ),
-            3 => (
+            (EditorTab::Theme, 3) => (
                 "Duvar Karartma",
                 format!(
                     "{}%",
                     (self.config.theme.wallpaper_dim * 100.0).round() as u32
                 ),
             ),
-            4 => (
+            (EditorTab::Theme, 4) => (
                 "Dış Köşe",
                 format!("{} px", self.config.theme.radius_outer as u32),
             ),
-            5 => (
+            (EditorTab::Theme, 5) => (
                 "İç Köşe",
                 format!("{} px", self.config.theme.radius_inner as u32),
             ),
-            6 => (
+            (EditorTab::Theme, 6) => ("Önizleme", self.preview_mode.label().to_owned()),
+
+            (EditorTab::Effects, 0) => {
+                let is_custom = self.config.effects.preset == EffectPreset::None
+                    && (resolved_fx.scanlines > 0.01
+                        || resolved_fx.chromatic_aberration > 0.01
+                        || resolved_fx.noise > 0.01
+                        || resolved_fx.blur_radius > 0);
+                let name = if is_custom {
+                    "Özel"
+                } else {
+                    self.config.effects.preset.label()
+                };
+                ("Efekt Ön Ayarı", name.to_owned())
+            }
+            (EditorTab::Effects, 1) => (
+                "Canlı Arka Plan",
+                self.config.effects.procedural_backdrop.label().to_owned(),
+            ),
+            (EditorTab::Effects, 2) => (
+                "Tarama Çizgisi",
+                format!("{}%", (resolved_fx.scanlines * 100.0).round() as u32),
+            ),
+            (EditorTab::Effects, 3) => (
+                "Renk Sapması",
+                format!(
+                    "{}%",
+                    (resolved_fx.chromatic_aberration * 100.0).round() as u32
+                ),
+            ),
+            (EditorTab::Effects, 4) => (
+                "VHS Paraziti",
+                format!("{}%", (resolved_fx.noise * 100.0).round() as u32),
+            ),
+            (EditorTab::Effects, 5) => (
+                "Vinyet",
+                format!("{}%", (resolved_fx.vignette * 100.0).round() as u32),
+            ),
+            (EditorTab::Effects, 6) => (
+                "Bulanıklık",
+                if resolved_fx.blur_radius == 0 {
+                    "Kapalı".into()
+                } else {
+                    format!("{} px", resolved_fx.blur_radius)
+                },
+            ),
+            (EditorTab::Effects, 7) => (
+                "Hata Glitch'i",
+                if self.config.effects.glitch_on_error {
+                    "Açık".into()
+                } else {
+                    "Kapalı".into()
+                },
+            ),
+            (EditorTab::Effects, 8) => (
+                "Animasyonlar",
+                if self.config.effects.animations_enabled {
+                    "Açık".into()
+                } else {
+                    "Kapalı".into()
+                },
+            ),
+
+            (EditorTab::System, 0) => (
                 "Otomatik Kilit",
                 format!("{} sn", self.config.timeouts.lock_seconds),
             ),
-            7 => (
+            (EditorTab::System, 1) => (
                 "Ekran Kapatma",
                 format!("{} sn", self.config.timeouts.dpms_off_seconds),
             ),
-            8 => (
+            (EditorTab::System, 2) => (
                 "Esnek Süre",
                 if self.config.timeouts.grace_seconds == 0 {
                     "Kapalı".into()
@@ -627,7 +907,7 @@ impl EditorApp {
                     format!("{} sn", self.config.timeouts.grace_seconds)
                 },
             ),
-            9 => (
+            (EditorTab::System, 3) => (
                 "Uyku Kilidi",
                 if self.config.timeouts.lock_before_sleep {
                     "Açık".into()
@@ -635,18 +915,26 @@ impl EditorApp {
                     "Kapalı".into()
                 },
             ),
-            10 => (
+            (EditorTab::System, 4) => (
                 "Doğrulama",
                 self.config.security.auth_mode.label().to_owned(),
             ),
-            11 => (
+            (EditorTab::System, 5) => (
                 "Hata Limiti",
-                format!(
-                    "{} / {} sn",
-                    self.config.security.max_failed_attempts, self.config.security.lockout_seconds
-                ),
+                format!("{} deneme", self.config.security.max_failed_attempts),
             ),
-            12 => ("Önizleme", self.preview_mode.label().to_owned()),
+            (EditorTab::System, 6) => (
+                "Hata Cezası",
+                format!("{} sn", self.config.security.lockout_seconds),
+            ),
+            (EditorTab::System, 7) => (
+                "Maks. FPS (D2)",
+                format!("{} FPS", self.config.performance.max_fps),
+            ),
+            (EditorTab::System, 8) => (
+                "0 FPS Uyku (D2)",
+                format!("{} sn", self.config.performance.idle_drop_seconds),
+            ),
             _ => ("", String::new()),
         }
     }
@@ -665,6 +953,12 @@ impl EditorApp {
         }
 
         if button == BTN_LEFT {
+            for (idx, rect) in self.tab_rects.iter().enumerate() {
+                if rect.contains(px, py) {
+                    self.switch_tab(EditorTab::ALL[idx]);
+                    return;
+                }
+            }
             if self.btn_save.contains(px, py) {
                 self.open_pretest_modal();
                 return;
@@ -679,7 +973,9 @@ impl EditorApp {
             }
         }
 
-        for (i, rect) in self.row_rects.iter().enumerate() {
+        let count = self.active_tab.row_count();
+        for i in 0..count {
+            let rect = self.row_rects[i];
             if rect.contains(px, py) {
                 let was_selected = self.selected == i;
                 self.selected = i;
@@ -707,8 +1003,9 @@ impl EditorApp {
         if self.modal.is_some() || delta == 0 {
             return;
         }
-        for (i, rect) in self.row_rects.iter().enumerate() {
-            if rect.contains(px, py) {
+        let count = self.active_tab.row_count();
+        for i in 0..count {
+            if self.row_rects[i].contains(px, py) {
                 self.selected = i;
                 self.adjust_selected(delta);
                 return;
@@ -740,7 +1037,7 @@ impl EditorApp {
         pixmap.fill(bg);
 
         let pad = 16_u32;
-        let sidebar_w = 324_u32.min(self.width.saturating_sub(280)).max(250);
+        let sidebar_w = 340_u32.min(self.width.saturating_sub(280)).max(264);
         let prev_x = pad + sidebar_w + pad;
         let prev_y = pad;
         let prev_w = self.width.saturating_sub(prev_x + pad).max(160);
@@ -767,16 +1064,6 @@ impl EditorApp {
                 text_primary_rgb,
                 0.96,
             );
-            draw_left_text(
-                &mut pixmap,
-                font,
-                "Fare veya klavye ile canlı düzenle",
-                12.0,
-                sb_x + 16.0,
-                sb_y + 48.0,
-                text_secondary_rgb,
-                0.86,
-            );
         }
 
         for (idx, color) in [bg, surface, border, accent, danger]
@@ -784,21 +1071,59 @@ impl EditorApp {
             .enumerate()
         {
             let sx = sb_x + sb_w - 18.0 - (4 - idx) as f32 * 15.0;
-            let sy = sb_y + 25.0;
+            let sy = sb_y + 24.0;
             if let Some(swatch) = rounded_rect(sx - 5.0, sy - 5.0, 10.0, 10.0, 3.0) {
                 fill_path(&mut pixmap, &swatch, color);
                 stroke_path(&mut pixmap, &swatch, border, 0.8);
             }
         }
 
-        let list_top = sb_y + 62.0;
-        let footer_h = 84.0;
-        let avail_h = (sb_h - 62.0 - footer_h).max(200.0);
-        let row_gap = 4.5;
-        let row_h =
-            ((avail_h - row_gap * (ITEM_COUNT as f32 - 1.0)) / ITEM_COUNT as f32).clamp(22.0, 36.0);
+        // 3 sekme dugmesi: Tema | Efektler | Sistem
+        let tab_y = sb_y + 46.0;
+        let tab_h = 30.0;
+        let tab_gap = 6.0;
+        let tab_w = (sb_w - 24.0 - tab_gap * 2.0) / 3.0;
+        let tab_r = theme.radius_inner.min(9.0);
 
-        for i in 0..ITEM_COUNT {
+        for (idx, tab) in EditorTab::ALL.iter().copied().enumerate() {
+            let tx = sb_x + 12.0 + idx as f32 * (tab_w + tab_gap);
+            let rect = Rect::new(tx, tab_y, tab_w, tab_h);
+            self.tab_rects[idx] = rect;
+
+            let active = self.active_tab == tab;
+            let hover =
+                self.modal.is_none() && rect.contains(self.pointer_pos.0, self.pointer_pos.1);
+
+            if let Some(p) = rounded_rect(rect.x, rect.y, rect.w, rect.h, tab_r) {
+                fill_path(&mut pixmap, &p, if active { accent } else { bg });
+                if !active {
+                    stroke_path(&mut pixmap, &p, if hover { accent } else { border }, 1.1);
+                }
+            }
+
+            if let Some(font) = self.assets.font() {
+                draw_centered_text(
+                    &mut pixmap,
+                    font,
+                    tab.label(),
+                    12.5,
+                    rect.x + rect.w * 0.5,
+                    rect.y + 19.5,
+                    if active { bg_rgb } else { text_secondary_rgb },
+                    0.96,
+                );
+            }
+        }
+
+        let row_count = self.active_tab.row_count();
+        let list_top = tab_y + tab_h + 12.0;
+        let footer_h = 84.0;
+        let avail_h = (sb_h - (list_top - sb_y) - footer_h).max(200.0);
+        let row_gap = 6.0;
+        let row_h =
+            ((avail_h - row_gap * (row_count as f32 - 1.0)) / row_count as f32).clamp(28.0, 42.0);
+
+        for i in 0..row_count {
             let ry = list_top + i as f32 * (row_h + row_gap);
             let rx = sb_x + 12.0;
             let rw = sb_w - 24.0;
@@ -924,8 +1249,8 @@ impl EditorApp {
             draw_centered_text(
                 &mut pixmap,
                 font,
-                "Tekerlek / ←→ değiştir  •  Tab önizleme  •  S kaydet",
-                11.0,
+                "1-3 sekme • Tab durum • Ctrl+Z geri al • S kaydet",
+                10.8,
                 sb_x + sb_w * 0.5,
                 sb_y + sb_h - 14.0,
                 text_secondary_rgb,
@@ -933,15 +1258,23 @@ impl EditorApp {
             );
         }
 
+        let fx = self.current_preview_fx();
+        let animate_procedural = self.modal.is_none()
+            && self.config.effects.procedural_backdrop != ProceduralBackdrop::Off;
         let needs_backdrop = self.backdrop_dirty
+            || animate_procedural
             || self
                 .preview_backdrop
                 .as_ref()
                 .is_none_or(|b| b.width() != prev_w || b.height() != prev_h);
         if needs_backdrop {
-            self.preview_backdrop = self
-                .assets
-                .build_backdrop(prev_w, prev_h, &self.config.theme);
+            self.preview_backdrop = self.assets.build_backdrop_with_effects(
+                prev_w,
+                prev_h,
+                &self.config.theme,
+                &self.config.effects,
+                fx.time_secs,
+            );
             self.backdrop_dirty = false;
         }
 
@@ -960,7 +1293,9 @@ impl EditorApp {
                 grace_ratio,
                 status_override,
             };
-            if let Some(preview) = render_lock_frame(&self.assets, &view) {
+            if let Some(preview) =
+                render_lock_frame_with_fx(&self.assets, &view, &self.config.effects, &fx)
+            {
                 pixmap.draw_pixmap(
                     prev_x as i32,
                     prev_y as i32,
@@ -998,8 +1333,10 @@ impl EditorApp {
 
         for (src, dst) in pixmap
             .data()
-            .chunks_exact(4)
-            .zip(canvas.chunks_exact_mut(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(canvas.as_chunks_mut::<4>().0.iter_mut())
         {
             dst[0] = src[2];
             dst[1] = src[1];
@@ -1526,10 +1863,32 @@ impl KeyboardHandler for EditorApp {
             return;
         }
 
+        if self.modifiers.ctrl {
+            match event.keysym {
+                Keysym::z | Keysym::Z => {
+                    if self.modifiers.shift {
+                        self.redo();
+                    } else {
+                        self.undo();
+                    }
+                    return;
+                }
+                Keysym::y | Keysym::Y => {
+                    self.redo();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        let count = self.active_tab.row_count();
         match event.keysym {
             Keysym::Escape | Keysym::q | Keysym::Q => {
                 self.should_exit = true;
             }
+            Keysym::_1 => self.switch_tab(EditorTab::Theme),
+            Keysym::_2 => self.switch_tab(EditorTab::Effects),
+            Keysym::_3 => self.switch_tab(EditorTab::System),
             Keysym::s | Keysym::S | Keysym::Return | Keysym::KP_Enter => {
                 self.open_pretest_modal();
             }
@@ -1541,11 +1900,11 @@ impl KeyboardHandler for EditorApp {
                 self.dirty = true;
             }
             Keysym::Up | Keysym::k => {
-                self.selected = (self.selected + ITEM_COUNT - 1) % ITEM_COUNT;
+                self.selected = (self.selected + count - 1) % count;
                 self.dirty = true;
             }
             Keysym::Down | Keysym::j => {
-                self.selected = (self.selected + 1) % ITEM_COUNT;
+                self.selected = (self.selected + 1) % count;
                 self.dirty = true;
             }
             Keysym::Left | Keysym::h => {
