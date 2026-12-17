@@ -2,13 +2,21 @@ use crate::auth_worker::{AuthOutcome, authenticate_isolated};
 use latch_core::audit::{append_audit_event, default_audit_path};
 use latch_core::auth::current_username;
 use latch_core::intelligence::LockWidgetState;
+use latch_core::live::{
+    MultiMonitorMode, append_door_note, default_cache_dir, default_notes_path, load_door_notes,
+};
 use latch_core::{LatchConfig, ProceduralBackdrop};
 use latch_platform::battery::{BatteryInfo, read_battery_info};
+use latch_platform::cache::{backdrop_cache_key, load_cached_backdrop, save_cached_backdrop};
 use latch_platform::effects::FrameFxState;
 use latch_platform::hooks::spawn_hook;
 use latch_platform::render::{
-    FrameView, RenderAssets, SteelFrameView, VisualState, current_minute_key,
-    render_lock_frame_with_fx, render_steel_frame,
+    FrameView, LiveHudView, RenderAssets, SteelFrameView, VisualState, current_minute_key,
+    render_lock_frame_with_fx, render_secondary_frame, render_steel_frame,
+};
+use latch_platform::sysinfo::{
+    CpuSampler, PerfSnapshot, ServiceState, query_niri_workspace_count, query_services,
+    read_notification_count, toggle_service,
 };
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
@@ -32,7 +40,7 @@ use smithay_client_toolkit::{
     delegate_seat, delegate_session_lock, delegate_shm, registry_handlers,
 };
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -52,6 +60,8 @@ pub struct LockOptions {
 
 struct SurfaceEntry {
     output: wl_output::WlOutput,
+    output_name: Option<String>,
+    is_primary: bool,
     surface: SessionLockSurface,
     width: u32,
     height: u32,
@@ -77,6 +87,8 @@ struct LatchApp {
     assets: Option<RenderAssets>,
     steel_mode: bool,
     audit_path: PathBuf,
+    cache_dir: PathBuf,
+    notes_path: PathBuf,
     username: String,
     password: String,
     visual_state: VisualState,
@@ -94,6 +106,19 @@ struct LatchApp {
     battery_simulated: bool,
     last_battery_check: Instant,
 
+    cpu_sampler: CpuSampler,
+    perf: Option<PerfSnapshot>,
+    notification_count: Option<usize>,
+    services: Vec<ServiceState>,
+    door_notes_count: usize,
+    niri_workspaces: Option<usize>,
+    peek_open: bool,
+    note_draft: Option<String>,
+    palette_open: bool,
+    palette_selected: usize,
+    toast: Option<(String, Instant)>,
+    last_live_refresh: Instant,
+
     started_at: Instant,
     last_activity: Instant,
     last_frame_at: Instant,
@@ -108,6 +133,8 @@ struct LatchApp {
 pub fn run_lock(config: LatchConfig, options: LockOptions) -> Result<(), String> {
     let assets = (!options.steel_mode).then(|| RenderAssets::load(&config));
     let audit_path = default_audit_path();
+    let cache_dir = default_cache_dir();
+    let notes_path = default_notes_path();
     let username = current_username().unwrap_or_else(|_| "kullanici".into());
 
     let conn = Connection::connect_to_env()
@@ -124,6 +151,27 @@ pub fn run_lock(config: LatchConfig, options: LockOptions) -> Result<(), String>
         .map_err(|err| format!("SHM bellek havuzu olusturulamadi: {err}"))?;
 
     let now = Instant::now();
+    let mut cpu_sampler = CpuSampler::default();
+    let initial_perf =
+        (!options.steel_mode && config.live.show_perf_radar).then(|| cpu_sampler.sample());
+    let initial_notifs = (!options.steel_mode && config.live.show_notification_shield)
+        .then(|| read_notification_count(config.live.notification_count_file.as_deref()));
+    let initial_services = if !options.steel_mode && !config.live.services.is_empty() {
+        query_services(&config.live.services)
+    } else {
+        Vec::new()
+    };
+    let initial_notes = if !options.steel_mode {
+        load_door_notes(&notes_path).map(|n| n.len()).unwrap_or(0)
+    } else {
+        0
+    };
+    let initial_ws = if !options.steel_mode {
+        query_niri_workspace_count()
+    } else {
+        None
+    };
+
     let mut app = LatchApp {
         registry_state: RegistryState::new(&globals),
         compositor_state,
@@ -141,6 +189,8 @@ pub fn run_lock(config: LatchConfig, options: LockOptions) -> Result<(), String>
         assets,
         steel_mode: options.steel_mode,
         audit_path,
+        cache_dir,
+        notes_path,
         username,
         password: String::new(),
         visual_state: VisualState::Idle,
@@ -161,6 +211,18 @@ pub fn run_lock(config: LatchConfig, options: LockOptions) -> Result<(), String>
             .or_else(|| (!options.steel_mode).then(read_battery_info).flatten()),
         battery_simulated: options.simulated_battery.is_some(),
         last_battery_check: now,
+        cpu_sampler,
+        perf: initial_perf,
+        notification_count: initial_notifs,
+        services: initial_services,
+        door_notes_count: initial_notes,
+        niri_workspaces: initial_ws,
+        peek_open: false,
+        note_draft: None,
+        palette_open: false,
+        palette_selected: 0,
+        toast: None,
+        last_live_refresh: now,
         started_at: now,
         last_activity: now,
         last_frame_at: now.checked_sub(Duration::from_secs(1)).unwrap_or(now),
@@ -187,11 +249,12 @@ pub fn run_lock(config: LatchConfig, options: LockOptions) -> Result<(), String>
             "LOCK_START"
         },
         &format!(
-            "user={} mode={} preset={} backdrop={} grace={}s",
+            "user={} mode={} preset={} backdrop={} monitors={} grace={}s",
             app.username,
             app.config.security.auth_mode.as_str(),
             app.config.effects.preset.as_str(),
             app.config.effects.procedural_backdrop.as_str(),
+            app.config.monitors.mode.as_str(),
             options.grace_secs
         ),
     );
@@ -255,6 +318,11 @@ impl LatchApp {
         }
     }
 
+    fn set_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), Instant::now() + Duration::from_secs(3)));
+        self.dirty = true;
+    }
+
     fn fire_hook(&self, command: Option<String>, extra_envs: &[(&str, &str)]) {
         if self.steel_mode {
             return;
@@ -267,6 +335,27 @@ impl LatchApp {
 
     fn mark_activity(&mut self) {
         self.last_activity = Instant::now();
+    }
+
+    fn refresh_live_data(&mut self) {
+        if self.steel_mode {
+            return;
+        }
+        if self.config.live.show_perf_radar || self.peek_open {
+            self.perf = Some(self.cpu_sampler.sample());
+        }
+        if self.config.live.show_notification_shield || self.peek_open {
+            self.notification_count = Some(read_notification_count(
+                self.config.live.notification_count_file.as_deref(),
+            ));
+        }
+        if !self.config.live.services.is_empty() {
+            self.services = query_services(&self.config.live.services);
+        }
+        if self.peek_open {
+            self.niri_workspaces = query_niri_workspace_count();
+        }
+        self.last_live_refresh = Instant::now();
     }
 
     fn frame_interval(&self) -> Duration {
@@ -303,7 +392,6 @@ impl LatchApp {
         self.last_activity.elapsed() < drop_after
     }
 
-    /// D2: Etkinlik yoksa 0 FPS olay tabanli uykuya dusen akilli bekleme suresi.
     fn next_poll_timeout_ms(&self) -> i32 {
         if self.in_burst_animation() {
             return self.frame_interval().as_millis().min(50) as i32;
@@ -368,6 +456,21 @@ impl LatchApp {
         }
     }
 
+    fn refresh_primary_flags(&mut self) {
+        let preferred = self.config.monitors.primary_output.as_deref();
+        let mut matched_idx = preferred.and_then(|pref| {
+            self.surfaces
+                .iter()
+                .position(|s| s.output_name.as_deref() == Some(pref))
+        });
+        if matched_idx.is_none() && !self.surfaces.is_empty() {
+            matched_idx = Some(0);
+        }
+        for (idx, entry) in self.surfaces.iter_mut().enumerate() {
+            entry.is_primary = Some(idx) == matched_idx;
+        }
+    }
+
     fn attach_output(&mut self, qh: &QueueHandle<Self>, output: &wl_output::WlOutput) -> bool {
         let Some(lock) = &self.session_lock else {
             return false;
@@ -375,16 +478,20 @@ impl LatchApp {
         if self.surfaces.iter().any(|s| s.output == *output) {
             return false;
         }
+        let output_name = self.output_state.info(output).and_then(|i| i.name);
         let wl_surface = self.compositor_state.create_surface(qh);
         let lock_surface = lock.create_lock_surface(wl_surface, output, qh);
         self.surfaces.push(SurfaceEntry {
             output: output.clone(),
+            output_name,
+            is_primary: false,
             surface: lock_surface,
             width: 0,
             height: 0,
             configured: false,
             backdrop: None,
         });
+        self.refresh_primary_flags();
         true
     }
 
@@ -548,6 +655,13 @@ impl LatchApp {
             }
         }
 
+        if let Some((_, until)) = &self.toast
+            && Instant::now() >= *until
+        {
+            self.toast = None;
+            self.dirty = true;
+        }
+
         if let Some(started) = self.glitch_started
             && started.elapsed().as_secs_f32() >= GLITCH_SECS + 0.05
         {
@@ -609,6 +723,16 @@ impl LatchApp {
             }
         }
 
+        if !self.steel_mode
+            && (self.peek_open || self.config.live.show_perf_radar)
+            && self.last_live_refresh.elapsed() >= Duration::from_secs(3)
+            && self.last_activity.elapsed()
+                < Duration::from_secs(self.config.performance.idle_drop_seconds.max(6))
+        {
+            self.refresh_live_data();
+            self.dirty = true;
+        }
+
         if let Some((started, total)) = self.dev_timeout
             && started.elapsed() >= total
         {
@@ -666,6 +790,9 @@ impl LatchApp {
                 self.failed_attempts
             ));
         }
+        if let Some((msg, _)) = &self.toast {
+            return Some(msg.clone());
+        }
         if let Some(rem) = self.grace_remaining_secs() {
             return Some(format!("Şifresiz açmak için dokun ({rem} sn)"));
         }
@@ -684,6 +811,40 @@ impl LatchApp {
             .map(ToOwned::to_owned)
     }
 
+    fn build_or_load_backdrop(
+        assets: &RenderAssets,
+        config: &LatchConfig,
+        cache_dir: &Path,
+        width: u32,
+        height: u32,
+        time_secs: f32,
+    ) -> Option<Pixmap> {
+        let is_static = config.effects.procedural_backdrop == ProceduralBackdrop::Off;
+        if is_static && config.live.cache_enabled {
+            let key = backdrop_cache_key(
+                config.general.wallpaper.as_deref(),
+                width,
+                height,
+                &config.theme.background,
+                config.theme.wallpaper_dim,
+                config.effects.resolved().blur_radius,
+            );
+            if let Some(cached) = load_cached_backdrop(cache_dir, &key, width, height) {
+                return Some(cached);
+            }
+            let built = assets.build_backdrop_with_effects(
+                width,
+                height,
+                &config.theme,
+                &config.effects,
+                time_secs,
+            )?;
+            save_cached_backdrop(cache_dir, &key, &built);
+            return Some(built);
+        }
+        assets.build_backdrop_with_effects(width, height, &config.theme, &config.effects, time_secs)
+    }
+
     fn redraw_all(&mut self) {
         let dot_count = self.password.chars().count();
         let ratio = self.dev_timeout_ratio();
@@ -693,6 +854,27 @@ impl LatchApp {
         let animate_procedural = !self.steel_mode
             && self.config.effects.procedural_backdrop != ProceduralBackdrop::Off
             && (self.in_ambient_animation() || self.in_burst_animation());
+
+        let palette_items: Vec<(String, String)> = self
+            .config
+            .live
+            .commands
+            .iter()
+            .map(|c| (c.label.clone(), c.command.clone()))
+            .collect();
+
+        let live_hud = LiveHudView {
+            perf: self.perf,
+            notification_count: self.notification_count,
+            services: &self.services,
+            door_notes_count: self.door_notes_count,
+            peek_open: self.peek_open,
+            niri_workspaces: self.niri_workspaces,
+            note_draft: self.note_draft.as_deref(),
+            palette_open: self.palette_open,
+            palette_items: &palette_items,
+            palette_selected: self.palette_selected,
+        };
 
         for entry in &mut self.surfaces {
             if !entry.configured || entry.width == 0 || entry.height == 0 {
@@ -718,11 +900,12 @@ impl LatchApp {
                         .as_ref()
                         .is_none_or(|b| b.width() != entry.width || b.height() != entry.height);
                 if needs_backdrop {
-                    entry.backdrop = assets.build_backdrop_with_effects(
+                    entry.backdrop = Self::build_or_load_backdrop(
+                        assets,
+                        &self.config,
+                        &self.cache_dir,
                         entry.width,
                         entry.height,
-                        &self.config.theme,
-                        &self.config.effects,
                         fx.time_secs,
                     );
                 }
@@ -731,19 +914,30 @@ impl LatchApp {
                     continue;
                 };
 
-                let view = FrameView {
-                    backdrop,
-                    theme: &self.config.theme,
-                    username: &self.username,
-                    dot_count,
-                    state: self.visual_state,
-                    caps_lock: self.modifiers.caps_lock,
-                    battery: self.battery,
-                    dev_timeout_ratio: ratio,
-                    grace_ratio,
-                    status_override: status_override.as_deref(),
-                };
-                render_lock_frame_with_fx(assets, &view, &self.config.effects, &fx)
+                if !entry.is_primary && self.config.monitors.mode != MultiMonitorMode::AllFull {
+                    render_secondary_frame(
+                        assets,
+                        backdrop,
+                        &self.config.theme,
+                        self.config.monitors.mode,
+                        self.config.monitors.secondary_dim,
+                    )
+                } else {
+                    let view = FrameView {
+                        backdrop,
+                        theme: &self.config.theme,
+                        username: &self.username,
+                        dot_count,
+                        state: self.visual_state,
+                        caps_lock: self.modifiers.caps_lock,
+                        battery: self.battery,
+                        dev_timeout_ratio: ratio,
+                        grace_ratio,
+                        status_override: status_override.as_deref(),
+                        live: Some(&live_hud),
+                    };
+                    render_lock_frame_with_fx(assets, &view, &self.config.effects, &fx)
+                }
             } else {
                 None
             };
@@ -779,6 +973,36 @@ impl LatchApp {
             wl_surface.attach(Some(buffer.wl_buffer()), 0, 0);
             wl_surface.damage_buffer(0, 0, entry.width as i32, entry.height as i32);
             wl_surface.commit();
+        }
+    }
+
+    fn handle_service_hotkey(&mut self, index: usize) {
+        if self.steel_mode {
+            return;
+        }
+        let Some(item) = self.config.live.services.get(index).cloned() else {
+            return;
+        };
+        match toggle_service(&item) {
+            Ok(now_active) => {
+                self.audit(
+                    "SERVICE_TOGGLE",
+                    &format!("unit={} active={now_active}", item.unit),
+                );
+                self.services = query_services(&self.config.live.services);
+                self.set_toast(format!(
+                    "{}: {}",
+                    item.name,
+                    if now_active {
+                        "Açıldı"
+                    } else {
+                        "Durduruldu"
+                    }
+                ));
+            }
+            Err(err) => {
+                self.set_toast(err);
+            }
         }
     }
 }
@@ -855,8 +1079,15 @@ impl OutputHandler for LatchApp {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _output: wl_output::WlOutput,
+        output: wl_output::WlOutput,
     ) {
+        let name = self.output_state.info(&output).and_then(|i| i.name);
+        for entry in &mut self.surfaces {
+            if entry.output == output {
+                entry.output_name = name.clone();
+            }
+        }
+        self.refresh_primary_flags();
         self.dirty = true;
     }
 
@@ -869,6 +1100,7 @@ impl OutputHandler for LatchApp {
         let before = self.surfaces.len();
         self.surfaces.retain(|s| s.output != output);
         if self.surfaces.len() != before {
+            self.refresh_primary_flags();
             self.audit(
                 "OUTPUT_REMOVED",
                 &format!("active_outputs={}", self.surfaces.len()),
@@ -1020,8 +1252,127 @@ impl KeyboardHandler for LatchApp {
             return;
         }
 
+        // S4: Kapiya Not Birak modu aktifse girisi oraya yonlendir
+        if let Some(mut draft) = self.note_draft.take() {
+            match event.keysym {
+                Keysym::Escape => {
+                    self.dirty = true;
+                }
+                Keysym::Return | Keysym::KP_Enter => {
+                    if let Ok(count) = append_door_note(&self.notes_path, "Ziyaretçi", &draft) {
+                        self.door_notes_count = count;
+                        self.audit("DOOR_NOTE", &format!("total={count}"));
+                        self.set_toast("Not kapıya bırakıldı");
+                    } else {
+                        self.dirty = true;
+                    }
+                }
+                Keysym::BackSpace => {
+                    draft.pop();
+                    self.note_draft = Some(draft);
+                    self.dirty = true;
+                }
+                _ => {
+                    if !self.modifiers.ctrl
+                        && !self.modifiers.alt
+                        && let Some(text) = event.utf8
+                    {
+                        for ch in text.chars().filter(|c| !c.is_control()) {
+                            if draft.chars().count() < 80 {
+                                draft.push(ch);
+                            }
+                        }
+                    }
+                    self.note_draft = Some(draft);
+                    self.dirty = true;
+                }
+            }
+            return;
+        }
+
+        // P3: Beyaz Listeli Mini Komut Paleti aktifse
+        if self.palette_open {
+            let count = self.config.live.commands.len().min(6);
+            match event.keysym {
+                Keysym::Escape => {
+                    self.palette_open = false;
+                    self.dirty = true;
+                }
+                Keysym::Up | Keysym::k if count > 0 => {
+                    self.palette_selected = (self.palette_selected + count - 1) % count;
+                    self.dirty = true;
+                }
+                Keysym::Down | Keysym::j if count > 0 => {
+                    self.palette_selected = (self.palette_selected + 1) % count;
+                    self.dirty = true;
+                }
+                Keysym::Return | Keysym::KP_Enter => {
+                    if let Some(cmd) = self
+                        .config
+                        .live
+                        .commands
+                        .get(self.palette_selected)
+                        .cloned()
+                    {
+                        spawn_hook(
+                            Some(&cmd.command),
+                            &[("LATCH_EVENT", "palette"), ("LATCH_USER", &self.username)],
+                        );
+                        self.audit("PALETTE_EXEC", &format!("id={}", cmd.id));
+                        self.set_toast(format!("Çalıştırıldı: {}", cmd.label));
+                    }
+                    self.palette_open = false;
+                    self.dirty = true;
+                }
+                _ => {}
+            }
+            return;
+        }
+
         if self.auth_rx.is_some() || self.lockout_until.is_some() {
             return;
+        }
+
+        // Canli sistem kisayollari (yalnizca Ctrl kombinasyonlari, parolayi etkilemez)
+        if self.modifiers.ctrl && !self.steel_mode {
+            match event.keysym {
+                Keysym::p | Keysym::P if self.config.live.allow_peek_window => {
+                    self.peek_open = !self.peek_open;
+                    if self.peek_open {
+                        self.refresh_live_data();
+                    }
+                    self.dirty = true;
+                    return;
+                }
+                Keysym::n | Keysym::N if self.config.live.allow_door_notes => {
+                    self.note_draft = Some(String::new());
+                    self.dirty = true;
+                    return;
+                }
+                Keysym::k | Keysym::K if !self.config.live.commands.is_empty() => {
+                    self.palette_open = true;
+                    self.palette_selected = 0;
+                    self.dirty = true;
+                    return;
+                }
+                Keysym::_1 => {
+                    self.handle_service_hotkey(0);
+                    return;
+                }
+                Keysym::_2 => {
+                    self.handle_service_hotkey(1);
+                    return;
+                }
+                Keysym::_3 => {
+                    self.handle_service_hotkey(2);
+                    return;
+                }
+                Keysym::_4 => {
+                    self.handle_service_hotkey(3);
+                    return;
+                }
+                _ => {}
+            }
         }
 
         match event.keysym {

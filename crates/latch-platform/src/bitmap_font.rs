@@ -1,6 +1,6 @@
 use tiny_skia::Pixmap;
 
-/// K1 Celik Cekirdek icin sifir dosya bagimlilikli gomulu 5x7 piksel yazi tipi.
+/// K1 Celik Cekirdek ve fonts-uz diyet modu icin gomulu 5x7 piksel yazi tipi.
 pub fn draw_centered_bitmap_text(
     pixmap: &mut Pixmap,
     text: &str,
@@ -17,8 +17,36 @@ pub fn draw_centered_bitmap_text(
     let char_advance = 6 * scale;
     let total_w = (count as u32) * char_advance - scale;
     let start_x = (cx - total_w as f32 * 0.5).round() as i32;
-    let base_y = top_y.round() as i32;
+    draw_bitmap_text_at(pixmap, text, scale, start_x, top_y.round() as i32, rgb);
+}
 
+pub fn draw_left_bitmap_text(
+    pixmap: &mut Pixmap,
+    text: &str,
+    scale: u32,
+    left_x: f32,
+    top_y: f32,
+    rgb: [u8; 3],
+) {
+    draw_bitmap_text_at(
+        pixmap,
+        text,
+        scale.max(1),
+        left_x.round() as i32,
+        top_y.round() as i32,
+        rgb,
+    );
+}
+
+fn draw_bitmap_text_at(
+    pixmap: &mut Pixmap,
+    text: &str,
+    scale: u32,
+    start_x: i32,
+    base_y: i32,
+    rgb: [u8; 3],
+) {
+    let char_advance = 6 * scale;
     let width = pixmap.width() as i32;
     let height = pixmap.height() as i32;
     let data = pixmap.data_mut();
@@ -62,7 +90,7 @@ fn normalize_ascii(ch: char) -> char {
         'ö' | 'Ö' => 'O',
         'ş' | 'Ş' => 'S',
         'ü' | 'Ü' => 'U',
-        '•' => '-',
+        '•' | '·' => '-',
         other => other.to_ascii_uppercase(),
     }
 }

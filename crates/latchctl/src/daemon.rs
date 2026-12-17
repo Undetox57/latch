@@ -2,6 +2,7 @@ use latch_core::{LatchConfig, resolve_sibling_binary};
 use latch_platform::ipc::daemon_socket_path;
 use latch_platform::niri::set_monitors_power;
 use latch_platform::sleep::{SleepEvent, spawn_sleep_watcher};
+use latch_platform::sysinfo::ensure_pre_session_services;
 use smithay_client_toolkit::reexports::client::backend::WaylandError;
 use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
 use smithay_client_toolkit::reexports::client::protocol::wl_seat;
@@ -72,6 +73,16 @@ struct DaemonApp {
 }
 
 pub fn run_daemon(config: LatchConfig, options: DaemonOptions) -> Result<(), String> {
+    if !config.live.pre_session_services.is_empty() {
+        for (unit, res) in ensure_pre_session_services(&config.live.pre_session_services) {
+            match res {
+                Ok(true) => eprintln!("[latch-daemon] P4 oturum oncesi servis baslatildi: {unit}"),
+                Ok(false) => {}
+                Err(err) => eprintln!("[latch-daemon] P4 servis uyarisi ({unit}): {err}"),
+            }
+        }
+    }
+
     let lock_secs = options
         .lock_after_override
         .unwrap_or(config.timeouts.lock_seconds);

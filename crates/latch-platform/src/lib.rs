@@ -1,7 +1,9 @@
 pub mod battery;
+pub mod cache;
 pub mod hooks;
 pub mod ipc;
 pub mod niri;
+pub mod sysinfo;
 
 #[cfg(feature = "logind")]
 pub mod sleep;

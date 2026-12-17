@@ -19,7 +19,7 @@
 - [x] **K3** — İzin Kalkanı (indirilen tema/eklenti sandbox'ı)
 - [x] **K4** — Çökme Döngüsü Kırıcı (tekrarlayan hatada otomatik güvenli mod)
 - [x] **K5** — Çevrimdışı Acil Kurtarma Kodları (tek kullanımlık, tuzlanmış hash'li kodlar)
-- [ ] **K6** — Bildirim ve Pencere Sızıntısı Kalkanı (yalnızca özet sayaç)
+- [x] **K6** — Bildirim ve Pencere Sızıntısı Kalkanı (yalnızca özet sayaç)
 - [x] **K7** — Temiz Kilit Katmanı (`ext-session-lock-v1` güvenli oturum kilidi)
 
 ## G — Görünüş, Ses ve Deneyim (G1–G11)
@@ -36,19 +36,19 @@
 - [x] **G11** — Prosedürel Canlı Arka Planlar
 
 ## D — Donanım, Performans ve Fiziksel Dünya (D1–D7)
-- [ ] **D1** — Patates PC Performans Radarı (canlı RAM/CPU/GPU bütçesi)
+- [x] **D1** — Patates PC Performans Radarı (canlı RAM/CPU/GPU bütçesi)
 - [x] **D2** — Akıllı Uyku / Dinamik FPS Düşürme
-- [ ] **D3** — Çoklu Monitör Seçenekleri (ana/yan ekran ayrı görünüm ve karartma)
+- [x] **D3** — Çoklu Monitör Seçenekleri (ana/yan ekran ayrı görünüm ve karartma)
 - [ ] **D4** — Fiziksel Anahtar (USB) ile Kilit Açma / Kilitleme
 - [ ] **D5** — Oyun Kolu (Gamepad) ile Kilit Açma
 - [ ] **D6** — Yerel Ağ / Telefon ile Kilit Açma (tek kullanımlık QR / LAN)
 - [ ] **D7** — Donanım / Seri Port (COM) Köprüsü (RFID, NFC, parmak izi, fiziksel anahtar)
 
 ## S — Güvenlik Etkileşimi, Savunma ve Sosyal Katman (S1–S5)
-- [ ] **S1** — Canlı Gözetleme Penceresi
+- [x] **S1** — Canlı Gözetleme Penceresi
 - [x] **S2** — Yem / Panik PIN (Duress PIN)
 - [x] **S3** — Özelleştirilebilir Yanlış Deneme Cezası (özel limit, katlanan bekleme süresi, `on_auth_fail` / `on_lockout` kancaları)
-- [ ] **S4** — "Kapıya Not Bırak" (tek yönlü Post-it widget'ı)
+- [x] **S4** — "Kapıya Not Bırak" (tek yönlü Post-it widget'ı)
 - [ ] **S5** — Yakınlık / Cihaz Tabanlı (Bluetooth) Otomatik Kilitleme
 
 ## E — Editörün Derin Güçleri (E1–E8)
@@ -62,10 +62,10 @@
 - [ ] **E8** — Taslak / İstek Modu (Blueprint)
 
 ## P — Arka Plan Servisleri ve Otomasyon (P1–P4)
-- [ ] **P1** — Canlı Servis Anahtarları (Tailscale / VPN / yerel servis LED kontrolü)
+- [x] **P1** — Canlı Servis Anahtarları (Tailscale / VPN / yerel servis LED kontrolü)
 - [x] **P2** — Kilit / Açılış Olay Tetikleyicileri (yaşam döngüsü kancaları)
-- [ ] **P3** — Beyaz Listeli Mini Komut Paleti
-- [ ] **P4** — Oturum Öncesi Başlatıcı Köprüsü
+- [x] **P3** — Beyaz Listeli Mini Komut Paleti
+- [x] **P4** — Oturum Öncesi Başlatıcı Köprüsü
 
 ## UX — Editör UX ve "Aşamalı Derinlik" (UX1–UX15)
 - [ ] **UX1** — İçini Aç / Parçala (Deconstruct)
@@ -94,16 +94,16 @@
 
 ## L — Linux, Wayland ve Niri Entegrasyonu (L1–L5)
 - [ ] **L1** — Kademeli Grafik Motoru (Vulkan → OpenGL ES → CPU `tiny-skia`)
-- [ ] **L2** — Sıfır Yüklü Sistem Veri Köprüsü (D-Bus / Niri IPC)
+- [x] **L2** — Sıfır Yüklü Sistem Veri Köprüsü (D-Bus / Niri IPC)
 - [ ] **L3** — `greetd` Entegrasyonu
-- [ ] **L4** — `latchctl` & Niri Entegrasyonu
+- [x] **L4** — `latchctl` & Niri Entegrasyonu
 - [x] **L5** — Ekran Tak-Çıkar (Hotplug) Güvenlik Zırhı
 
 ## T — Teknik Altyapı Zırhları (T1–T4)
 - [x] **T1** — İzole Doğrulama Süreci (PAM + Latch Vault hibrit kasa)
 - [x] **T2** — Derleme Zamanı Modül Diyeti (Cargo feature flag'leri)
-- [ ] **T3** — Başlangıç Gecikmesini Yok Eden Önbellek
-- [ ] **T4** — Canlı Teşhis Aracı
+- [x] **T3** — Başlangıç Gecikmesini Yok Eden Önbellek
+- [x] **T4** — Canlı Teşhis Aracı
 
 ## M — Tema Zekâsı ve Veri Modeli (M1–M4)
 - [x] **M1** — Kullanıcı Değişkenleri

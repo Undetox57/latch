@@ -2,18 +2,20 @@ pub mod audit;
 pub mod auth;
 pub mod crypto;
 pub mod intelligence;
+pub mod live;
 pub mod package;
 pub mod pretest;
 pub mod recovery;
 pub mod vault;
 
 use intelligence::{SimulationProfile, ThemeProfile, ThemeRule, WidgetStatesConfig};
+use live::{LiveSystemConfig, MonitorConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 
 fn default_schema_version() -> u32 {
     SCHEMA_VERSION
@@ -273,6 +275,8 @@ pub struct LatchConfig {
     pub hooks: HooksConfig,
     pub effects: EffectsConfig,
     pub performance: PerformanceConfig,
+    pub monitors: MonitorConfig,
+    pub live: LiveSystemConfig,
     pub theme: ThemeConfig,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vars: BTreeMap<String, String>,
@@ -296,6 +300,8 @@ impl Default for LatchConfig {
             hooks: HooksConfig::default(),
             effects: EffectsConfig::default(),
             performance: PerformanceConfig::default(),
+            monitors: MonitorConfig::default(),
+            live: LiveSystemConfig::default(),
             theme: ThemeConfig::default(),
             vars: BTreeMap::new(),
             states: WidgetStatesConfig::default(),
@@ -577,6 +583,19 @@ impl LatchConfig {
         }
         if !(2..=120).contains(&self.performance.idle_drop_seconds) {
             errors.push("performance.idle_drop_seconds 2 ile 120 arasinda olmali".into());
+        }
+        if !(0.0..=1.0).contains(&self.monitors.secondary_dim) {
+            errors.push("monitors.secondary_dim 0.0 ile 1.0 arasinda olmali".into());
+        }
+        for svc in &self.live.services {
+            if svc.name.trim().is_empty() || svc.unit.trim().is_empty() {
+                errors.push("live.services icinde name ve unit bos olamaz".into());
+            }
+        }
+        for cmd in &self.live.commands {
+            if cmd.label.trim().is_empty() || cmd.command.trim().is_empty() {
+                errors.push("live.commands icinde label ve command bos olamaz".into());
+            }
         }
         for (name, raw_hex) in [
             ("background", &self.theme.background),

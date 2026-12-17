@@ -1,14 +1,16 @@
 use crate::battery::BatteryInfo;
-use crate::bitmap_font::draw_centered_bitmap_text;
+use crate::bitmap_font::{draw_centered_bitmap_text, draw_left_bitmap_text};
 use crate::effects::{
     FrameFxState, apply_post_effects, blur_pixmap_in_place, render_procedural_backdrop,
 };
+use crate::sysinfo::{PerfSnapshot, ServiceState};
 #[cfg(feature = "fonts")]
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
 #[cfg(feature = "wallpaper")]
 use image::RgbaImage;
 #[cfg(feature = "wallpaper")]
 use image::imageops::{FilterType, crop_imm, resize};
+use latch_core::live::MultiMonitorMode;
 use latch_core::{EffectsConfig, LatchConfig, ProceduralBackdrop, ThemeConfig};
 #[cfg(feature = "fonts")]
 use std::fs;
@@ -31,6 +33,19 @@ pub struct RenderAssets {
     default_effects: EffectsConfig,
 }
 
+pub struct LiveHudView<'a> {
+    pub perf: Option<PerfSnapshot>,
+    pub notification_count: Option<usize>,
+    pub services: &'a [ServiceState],
+    pub door_notes_count: usize,
+    pub peek_open: bool,
+    pub niri_workspaces: Option<usize>,
+    pub note_draft: Option<&'a str>,
+    pub palette_open: bool,
+    pub palette_items: &'a [(String, String)],
+    pub palette_selected: usize,
+}
+
 pub struct FrameView<'a> {
     pub backdrop: &'a Pixmap,
     pub theme: &'a ThemeConfig,
@@ -42,6 +57,7 @@ pub struct FrameView<'a> {
     pub dev_timeout_ratio: Option<f32>,
     pub grace_ratio: Option<f32>,
     pub status_override: Option<&'a str>,
+    pub live: Option<&'a LiveHudView<'a>>,
 }
 
 /// K1 Celik Cekirdek (degistirilemez yedek kilit) gorunum verisi.
@@ -678,6 +694,10 @@ pub fn render_lock_frame_with_fx(
         }
     }
 
+    if let Some(live) = view.live {
+        draw_live_hud(&mut pixmap, assets, view.theme, live, surface, border);
+    }
+
     apply_post_effects(&mut pixmap, effects, view.theme, fx);
 
     Some(pixmap)
@@ -1021,4 +1041,419 @@ pub fn parse_hex_rgb(hex: &str) -> [u8; 3] {
 pub fn parse_hex(hex: &str, alpha: u8) -> Color {
     let [r, g, b] = parse_hex_rgb(hex);
     Color::from_rgba8(r, g, b, alpha)
+}
+
+/// D3: Coklu monitorde yan ekranlar icin karartilmis veya siyah guvenli yuzey uretir.
+pub fn render_secondary_frame(
+    assets: &RenderAssets,
+    backdrop: &Pixmap,
+    theme: &ThemeConfig,
+    mode: MultiMonitorMode,
+    secondary_dim: f32,
+) -> Option<Pixmap> {
+    let w = backdrop.width();
+    let h = backdrop.height();
+    let bg_rgb = parse_hex_rgb(&theme.background);
+
+    match mode {
+        MultiMonitorMode::PrimaryOnly | MultiMonitorMode::SecondaryBlank => {
+            let mut pm = Pixmap::new(w, h)?;
+            pm.fill(Color::from_rgba8(bg_rgb[0], bg_rgb[1], bg_rgb[2], 255));
+            Some(pm)
+        }
+        MultiMonitorMode::SecondaryDim | MultiMonitorMode::AllFull => {
+            let mut pm = backdrop.clone();
+            let dim = secondary_dim.clamp(0.0, 1.0);
+            let keep = 1.0 - dim;
+            let br = f32::from(bg_rgb[0]) * dim;
+            let bg = f32::from(bg_rgb[1]) * dim;
+            let bb = f32::from(bg_rgb[2]) * dim;
+            for px in pm.data_mut().as_chunks_mut::<4>().0.iter_mut() {
+                px[0] = (f32::from(px[0]) * keep + br).round() as u8;
+                px[1] = (f32::from(px[1]) * keep + bg).round() as u8;
+                px[2] = (f32::from(px[2]) * keep + bb).round() as u8;
+                px[3] = 255;
+            }
+            let (hour, min) = current_minute_key();
+            let clock = format!("{hour:02}:{min:02}");
+            let sec_rgb = parse_hex_rgb(&theme.text_secondary);
+            draw_ui_centered(
+                &mut pm,
+                assets,
+                &clock,
+                28.0,
+                w as f32 * 0.5,
+                h as f32 * 0.5,
+                sec_rgb,
+            );
+            Some(pm)
+        }
+    }
+}
+
+fn draw_live_hud(
+    pixmap: &mut Pixmap,
+    assets: &RenderAssets,
+    theme: &ThemeConfig,
+    live: &LiveHudView<'_>,
+    surface: Color,
+    border: Color,
+) {
+    let wf = pixmap.width() as f32;
+    let hf = pixmap.height() as f32;
+    if wf < 320.0 || hf < 240.0 {
+        return;
+    }
+
+    let bg = parse_hex(&theme.background, 235);
+    let accent = parse_hex(&theme.accent, 255);
+    let text_primary_rgb = parse_hex_rgb(&theme.text_primary);
+    let text_secondary_rgb = parse_hex_rgb(&theme.text_secondary);
+    let accent_rgb = parse_hex_rgb(&theme.accent);
+    let bg_rgb = parse_hex_rgb(&theme.background);
+
+    // Sol ust: D1 Performans Radari + K6 Bildirim Kalkani + S4 Not Rozeti
+    let mut left_x = 20.0_f32;
+    let top_y = 20.0_f32;
+    let pill_h = 30.0_f32;
+
+    if let Some(perf) = live.perf {
+        let rss_mb =
+            (f32::from(perf.process_rss_kb.min(u32::from(u16::MAX)) as u16) / 1024.0).max(1.0);
+        let label = format!(
+            "CPU {}%  •  RAM {:.1}G  •  Latch {:.0}M",
+            perf.cpu_percent,
+            perf.ram_used_mb as f32 / 1024.0,
+            rss_mb
+        );
+        let pw = (label.chars().count() as f32 * 7.2 + 22.0).clamp(160.0, 290.0);
+        if let Some(pill) = rounded_rect(left_x, top_y, pw, pill_h, theme.radius_inner) {
+            fill_path(pixmap, &pill, surface);
+            stroke_path(pixmap, &pill, border, 1.2);
+            draw_ui_left(
+                pixmap,
+                assets,
+                &label,
+                12.0,
+                left_x + 11.0,
+                top_y + 19.5,
+                text_secondary_rgb,
+            );
+            left_x += pw + 10.0;
+        }
+    }
+
+    if let Some(count) = live.notification_count {
+        let label = if count == 0 {
+            "Bildirim: 0".to_owned()
+        } else {
+            format!("Bildirim: {count} (gizli)")
+        };
+        let pw = (label.chars().count() as f32 * 7.4 + 22.0).clamp(96.0, 185.0);
+        if left_x + pw < wf - 140.0
+            && let Some(pill) = rounded_rect(left_x, top_y, pw, pill_h, theme.radius_inner)
+        {
+            fill_path(pixmap, &pill, surface);
+            stroke_path(pixmap, &pill, if count > 0 { accent } else { border }, 1.2);
+            draw_ui_left(
+                pixmap,
+                assets,
+                &label,
+                12.0,
+                left_x + 11.0,
+                top_y + 19.5,
+                if count > 0 {
+                    accent_rgb
+                } else {
+                    text_secondary_rgb
+                },
+            );
+            left_x += pw + 10.0;
+        }
+    }
+
+    if live.door_notes_count > 0 {
+        let label = format!("Not: {}", live.door_notes_count);
+        let pw = 76.0_f32;
+        if left_x + pw < wf - 140.0
+            && let Some(pill) = rounded_rect(left_x, top_y, pw, pill_h, theme.radius_inner)
+        {
+            fill_path(pixmap, &pill, surface);
+            stroke_path(pixmap, &pill, accent, 1.2);
+            draw_ui_centered(
+                pixmap,
+                assets,
+                &label,
+                12.0,
+                left_x + pw * 0.5,
+                top_y + 19.5,
+                accent_rgb,
+            );
+        }
+    }
+
+    // Sag ust altinda: P1 Canli Servis Anahtarlari (en fazla 4 LED rozeti)
+    if !live.services.is_empty() {
+        let mut sy = 60.0_f32;
+        for (idx, svc) in live.services.iter().take(4).enumerate() {
+            let label = format!("^{} {}", idx + 1, svc.name);
+            let pw = (label.chars().count() as f32 * 7.6 + 32.0).clamp(94.0, 165.0);
+            let px = wf - pw - 20.0;
+            if let Some(pill) = rounded_rect(px, sy, pw, 26.0, theme.radius_inner) {
+                fill_path(pixmap, &pill, surface);
+                stroke_path(pixmap, &pill, border, 1.1);
+                let led_color = if svc.active {
+                    accent
+                } else {
+                    parse_hex(&theme.text_secondary, 120)
+                };
+                if let Some(dot) = PathBuilder::from_circle(px + 13.0, sy + 13.0, 4.0) {
+                    fill_path(pixmap, &dot, led_color);
+                }
+                draw_ui_left(
+                    pixmap,
+                    assets,
+                    &label,
+                    12.0,
+                    px + 23.0,
+                    sy + 17.0,
+                    if svc.active {
+                        text_primary_rgb
+                    } else {
+                        text_secondary_rgb
+                    },
+                );
+            }
+            sy += 32.0;
+        }
+    }
+
+    // S1: Canli Gozetleme Penceresi (Ctrl+P ile acilan salt-okunur panel)
+    if live.peek_open {
+        let pw = 290.0_f32.min(wf - 40.0);
+        let ph = 176.0_f32;
+        let px = 20.0_f32;
+        let py = 62.0_f32;
+        if let Some(box_path) = rounded_rect(px, py, pw, ph, theme.radius_outer) {
+            fill_path(pixmap, &box_path, surface);
+            stroke_path(pixmap, &box_path, accent, 1.4);
+            draw_ui_left(
+                pixmap,
+                assets,
+                "CANLI GÖZETLEME (S1)",
+                13.0,
+                px + 14.0,
+                py + 26.0,
+                accent_rgb,
+            );
+            let mut row_y = py + 50.0;
+            if let Some(perf) = live.perf {
+                draw_ui_left(
+                    pixmap,
+                    assets,
+                    &format!(
+                        "CPU: {}%  |  RAM: {} / {} MB",
+                        perf.cpu_percent, perf.ram_used_mb, perf.ram_total_mb
+                    ),
+                    12.0,
+                    px + 14.0,
+                    row_y,
+                    text_primary_rgb,
+                );
+                row_y += 22.0;
+                draw_ui_left(
+                    pixmap,
+                    assets,
+                    &format!("Latch Bellek (RSS): {} KB", perf.process_rss_kb),
+                    12.0,
+                    px + 14.0,
+                    row_y,
+                    text_secondary_rgb,
+                );
+                row_y += 22.0;
+            }
+            if let Some(ws) = live.niri_workspaces {
+                draw_ui_left(
+                    pixmap,
+                    assets,
+                    &format!("Niri Çalışma Alanı: {ws}"),
+                    12.0,
+                    px + 14.0,
+                    row_y,
+                    text_secondary_rgb,
+                );
+                row_y += 22.0;
+            }
+            draw_ui_left(
+                pixmap,
+                assets,
+                &format!(
+                    "Bildirim: {}  |  Kapı Notu: {}",
+                    live.notification_count.unwrap_or(0),
+                    live.door_notes_count
+                ),
+                12.0,
+                px + 14.0,
+                row_y,
+                text_secondary_rgb,
+            );
+            draw_ui_left(
+                pixmap,
+                assets,
+                "Ctrl+P kapat • Ctrl+N not • Ctrl+K komut",
+                11.0,
+                px + 14.0,
+                py + ph - 14.0,
+                text_secondary_rgb,
+            );
+        }
+    }
+
+    // S4: Kapiya Not Birak (tek yonlu Post-it giris kutusu)
+    if let Some(draft) = live.note_draft {
+        let mw = 420.0_f32.min(wf - 36.0);
+        let mh = 152.0_f32;
+        let mx = (wf - mw) * 0.5;
+        let my = (hf - mh) * 0.5;
+        if let Some(scrim) = rounded_rect(0.0, 0.0, wf, hf, 0.0) {
+            fill_path(pixmap, &scrim, Color::from_rgba8(8, 10, 14, 155));
+        }
+        if let Some(card) = rounded_rect(mx, my, mw, mh, theme.radius_outer) {
+            fill_path(pixmap, &card, surface);
+            stroke_path(pixmap, &card, accent, 1.6);
+            draw_ui_centered(
+                pixmap,
+                assets,
+                "Kapıya Not Bırak (S4)",
+                15.5,
+                mx + mw * 0.5,
+                my + 32.0,
+                text_primary_rgb,
+            );
+            if let Some(inp) =
+                rounded_rect(mx + 22.0, my + 52.0, mw - 44.0, 44.0, theme.radius_inner)
+            {
+                fill_path(pixmap, &inp, bg);
+                stroke_path(pixmap, &inp, accent, 1.3);
+                let shown = if draft.is_empty() {
+                    "Kısa notunuzu yazıp Enter'a basın..."
+                } else {
+                    draft
+                };
+                draw_ui_left(
+                    pixmap,
+                    assets,
+                    shown,
+                    13.0,
+                    mx + 34.0,
+                    my + 78.5,
+                    if draft.is_empty() {
+                        text_secondary_rgb
+                    } else {
+                        text_primary_rgb
+                    },
+                );
+            }
+            draw_ui_centered(
+                pixmap,
+                assets,
+                "Enter: Kaydet   •   Esc: Vazgeç",
+                12.0,
+                mx + mw * 0.5,
+                my + mh - 20.0,
+                text_secondary_rgb,
+            );
+        }
+    }
+
+    // P3: Beyaz Listeli Mini Komut Paleti (Ctrl+K)
+    if live.palette_open && !live.palette_items.is_empty() {
+        let count = live.palette_items.len().min(6);
+        let mw = 400.0_f32.min(wf - 36.0);
+        let mh = 76.0 + count as f32 * 38.0;
+        let mx = (wf - mw) * 0.5;
+        let my = (hf - mh) * 0.5;
+        if let Some(scrim) = rounded_rect(0.0, 0.0, wf, hf, 0.0) {
+            fill_path(pixmap, &scrim, Color::from_rgba8(8, 10, 14, 155));
+        }
+        if let Some(card) = rounded_rect(mx, my, mw, mh, theme.radius_outer) {
+            fill_path(pixmap, &card, surface);
+            stroke_path(pixmap, &card, accent, 1.6);
+            draw_ui_centered(
+                pixmap,
+                assets,
+                "Beyaz Listeli Komut Paleti (P3)",
+                14.5,
+                mx + mw * 0.5,
+                my + 30.0,
+                text_primary_rgb,
+            );
+            for (idx, (label, _)) in live.palette_items.iter().take(count).enumerate() {
+                let ry = my + 44.0 + idx as f32 * 38.0;
+                let selected = idx == live.palette_selected;
+                if let Some(row) = rounded_rect(mx + 18.0, ry, mw - 36.0, 32.0, theme.radius_inner)
+                {
+                    fill_path(pixmap, &row, if selected { accent } else { bg });
+                    if !selected {
+                        stroke_path(pixmap, &row, border, 1.0);
+                    }
+                    draw_ui_left(
+                        pixmap,
+                        assets,
+                        label,
+                        13.0,
+                        mx + 30.0,
+                        ry + 20.5,
+                        if selected { bg_rgb } else { text_primary_rgb },
+                    );
+                }
+            }
+            draw_ui_centered(
+                pixmap,
+                assets,
+                "↑↓ Seç   •   Enter Çalıştır   •   Esc Kapat",
+                11.5,
+                mx + mw * 0.5,
+                my + mh - 12.0,
+                text_secondary_rgb,
+            );
+        }
+    }
+}
+
+fn draw_ui_centered(
+    pixmap: &mut Pixmap,
+    assets: &RenderAssets,
+    text: &str,
+    px_size: f32,
+    cx: f32,
+    baseline_y: f32,
+    rgb: [u8; 3],
+) {
+    let _ = assets;
+    #[cfg(feature = "fonts")]
+    if let Some(font) = &assets.font {
+        draw_centered_text(pixmap, font, text, px_size, cx, baseline_y, rgb, 0.95);
+        return;
+    }
+    let scale = if px_size >= 24.0 { 3 } else { 1 };
+    draw_centered_bitmap_text(pixmap, text, scale, cx, baseline_y - px_size * 0.55, rgb);
+}
+
+fn draw_ui_left(
+    pixmap: &mut Pixmap,
+    assets: &RenderAssets,
+    text: &str,
+    px_size: f32,
+    x: f32,
+    baseline_y: f32,
+    rgb: [u8; 3],
+) {
+    let _ = assets;
+    #[cfg(feature = "fonts")]
+    if let Some(font) = &assets.font {
+        draw_left_text(pixmap, font, text, px_size, x, baseline_y, rgb, 0.94);
+        return;
+    }
+    draw_left_bitmap_text(pixmap, text, 1, x, baseline_y - px_size * 0.55, rgb);
 }

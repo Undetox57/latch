@@ -7,6 +7,9 @@ use latch_core::auth::{authenticate_current_user, current_username, resolve_pam_
 use latch_core::intelligence::{
     active_profile_path, builtin_simulations, load_active_profile, save_active_profile,
 };
+use latch_core::live::{
+    append_door_note, clear_door_notes, default_cache_dir, default_notes_path, load_door_notes,
+};
 use latch_core::package::{
     ExportOptions, ImportOptions, PackageKind, PrefabSpec, default_library_root,
     export_config_package, export_prefab_package, import_package, inspect_package,
@@ -24,10 +27,15 @@ use latch_core::{
     LatchConfig, default_config_path, load_config, load_config_with_migration,
     resolve_sibling_binary,
 };
+use latch_platform::cache::{cache_stats, clear_cache};
 use latch_platform::ipc::{notify_waybar, send_daemon_command};
+use latch_platform::sysinfo::{
+    CpuSampler, ensure_pre_session_services, generate_niri_snippet, niri_socket_path,
+    query_niri_workspace_count, query_services, read_notification_count, toggle_service,
+};
 use std::fs;
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use zeroize::Zeroize;
 
@@ -68,11 +76,9 @@ enum VaultAction {
 enum PackAction {
     /// Mevcut ayari tek dosyalik seffaf .latch paketi olarak disa aktarir (F1-F4, F6)
     Export {
-        /// Cikti .latch dosya yolu
         output: PathBuf,
         #[arg(short, long)]
         config: Option<PathBuf>,
-        /// Paket turu: theme, preset, palette (F2)
         #[arg(long, default_value = "theme")]
         kind: String,
         #[arg(long, default_value = "soft-edge-custom")]
@@ -81,34 +87,25 @@ enum PackAction {
         author: String,
         #[arg(long, default_value = "Latch .latch tema paketi")]
         description: String,
-        /// Duvar kagidi dosyasini pakete dahil etmez
         #[arg(long)]
         no_wallpaper: bool,
-        /// F4 otomatik Patates PC diyetini devre disi birakir
         #[arg(long)]
         no_diet: bool,
     },
     /// .latch paketinin manifestosunu, SHA-256 butunlugunu ve K3 izinlerini denetler
-    Inspect {
-        /// Denetlenecek .latch dosyasi
-        package: PathBuf,
-    },
-    /// .latch paketini K3 izin kalkanindan gecirip yerel kutuphaneye (istege bagli aktif ayara) kurar
+    Inspect { package: PathBuf },
+    /// .latch paketini K3 izin kalkanindan gecirip yerel kutuphaneye kurar
     Import {
-        /// Ice aktarilacak .latch dosyasi
         package: PathBuf,
         #[arg(short, long)]
         config: Option<PathBuf>,
-        /// K3: Paket icindeki [hooks] kabuk komutlarina acik izin verir
         #[arg(long)]
         allow_hooks: bool,
-        /// Ice aktarilan temayi/efekti dogrudan aktif config.toml dosyasina uygular
         #[arg(long)]
         apply: bool,
     },
     /// F5: Kendi ozel widget'ini (Prefab) .latch mikro paketi olarak uretir
     Prefab {
-        /// Cikti .latch dosya yolu
         output: PathBuf,
         #[arg(long)]
         id: String,
@@ -143,6 +140,56 @@ enum ProfileAction {
 }
 
 #[derive(Subcommand)]
+enum NotesAction {
+    /// Kapiya birakilan tek yonlu Post-it notlarini listeler (S4)
+    List,
+    /// Kapiya yeni bir not birakir (S4)
+    Add {
+        message: String,
+        #[arg(long, default_value = "Kullanıcı")]
+        author: String,
+    },
+    /// Tum kapi notlarini temizler
+    Clear,
+}
+
+#[derive(Subcommand)]
+enum ServicesAction {
+    /// Tanimli canli servis anahtarlarinin durumunu gosterir (P1)
+    List {
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
+    /// Tanimli bir servisi acar veya kapatir (P1)
+    Toggle {
+        name: String,
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
+    /// Oturum oncesi tanimli kullanici servislerini ayaga kaldirir (P4)
+    Ensure {
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum CacheAction {
+    /// Baslangic onbellegi boyutunu ve dosya sayisini gosterir (T3)
+    Status,
+    /// Duvar kagidi onbellegini temizler (T3)
+    Clear,
+}
+
+#[derive(Subcommand)]
+enum NiriAction {
+    /// Niri IPC baglantisini ve calisma alanlarini canli sorgular (L2)
+    Status,
+    /// ~/.config/niri/config.kdl icin hazir Latch blogu uretir (L4)
+    Snippet,
+}
+
+#[derive(Subcommand)]
 enum Commands {
     /// Varsayilan Soft-Edge yapilandirmasini yazdirir veya dosyaya yazar
     InitConfig {
@@ -154,8 +201,13 @@ enum Commands {
         #[arg(short, long)]
         config: Option<PathBuf>,
     },
-    /// Aktif yapilandirma, PAM/Vault, on-test, profil, kurtarma ve daemon durumunu gosterir
+    /// Aktif yapilandirma, PAM/Vault, on-test, profil, canli sistem ve daemon durumunu gosterir
     Status {
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
+    /// T4: Canli sistem, Wayland, Niri IPC, PAM, onbellek ve ikili teshis araci
+    Doctor {
         #[arg(short, long)]
         config: Option<PathBuf>,
     },
@@ -184,6 +236,26 @@ enum Commands {
         #[command(subcommand)]
         action: ProfileAction,
     },
+    /// "Kapiya Not Birak" tek yonlu Post-it kayitlarini yonetir (S4)
+    Notes {
+        #[command(subcommand)]
+        action: NotesAction,
+    },
+    /// Canli servis anahtarlarini ve oturum oncesi koprusunu yonetir (P1, P4)
+    Services {
+        #[command(subcommand)]
+        action: ServicesAction,
+    },
+    /// Baslangic gecikmesini yok eden onbellegi yonetir (T3)
+    Cache {
+        #[command(subcommand)]
+        action: CacheAction,
+    },
+    /// Niri IPC durumu ve config.kdl entegrasyon blogu (L2, L4)
+    Niri {
+        #[command(subcommand)]
+        action: NiriAction,
+    },
     /// Gomulu ve ozel simulasyon profillerini listeler (M4)
     Simulations {
         #[arg(short, long)]
@@ -209,16 +281,12 @@ enum Commands {
         grace: u64,
         #[arg(long)]
         steel: bool,
-        /// Gecici efekt on ayari (none, crt, vhs, chromatic, frost)
         #[arg(long)]
         preset: Option<String>,
-        /// Gecici prosedurel arka plan (off, aurora, grid, starfield, wave)
         #[arg(long)]
         backdrop: Option<String>,
-        /// G9: Belirli bir tema profiliyle kilitle
         #[arg(long)]
         profile: Option<String>,
-        /// M4: Gomulu simulasyon profiliyle kilitle
         #[arg(long)]
         sim: Option<String>,
         #[arg(long, hide = true)]
@@ -328,6 +396,10 @@ pub fn run() -> ExitCode {
             let recovery_path = default_recovery_path();
             let vault_path = default_vault_path();
             let audit_path = default_audit_path();
+            let notes_count = load_door_notes(&default_notes_path())
+                .map(|n| n.len())
+                .unwrap_or(0);
+            let (cache_files, cache_bytes) = cache_stats(&default_cache_dir());
             let active_prof =
                 load_active_profile(&active_profile_path()).unwrap_or_else(|| "varsayilan".into());
 
@@ -375,6 +447,29 @@ pub fn run() -> ExitCode {
                     "kapali"
                 },
                 if cfg.effects.glitch_on_error {
+                    "acik"
+                } else {
+                    "kapali"
+                }
+            );
+            println!(
+                "Canli Sistem : radar={}, bildirim={}, servis={}, komut={}, not={}, monitor={}",
+                if cfg.live.show_perf_radar {
+                    "acik"
+                } else {
+                    "kapali"
+                },
+                read_notification_count(cfg.live.notification_count_file.as_deref()),
+                cfg.live.services.len(),
+                cfg.live.commands.len(),
+                notes_count,
+                cfg.monitors.mode.label()
+            );
+            println!(
+                "Onbellek (T3): {} dosya ({} KB) [{}]",
+                cache_files,
+                cache_bytes / 1024,
+                if cfg.live.cache_enabled {
                     "acik"
                 } else {
                     "kapali"
@@ -429,6 +524,7 @@ pub fn run() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        Commands::Doctor { config } => run_doctor(config.as_deref()),
         Commands::Test { config } => {
             let (cfg, _) = match load_config(config.as_deref()) {
                 Ok(res) => res,
@@ -492,6 +588,10 @@ pub fn run() -> ExitCode {
         Commands::Vault { action } => handle_vault_action(action),
         Commands::Pack { action } => handle_pack_action(action),
         Commands::Profile { action } => handle_profile_action(action),
+        Commands::Notes { action } => handle_notes_action(action),
+        Commands::Services { action } => handle_services_action(action),
+        Commands::Cache { action } => handle_cache_action(action),
+        Commands::Niri { action } => handle_niri_action(action),
         Commands::Simulations { config } => {
             let (cfg, _) = match load_config(config.as_deref()) {
                 Ok(res) => res,
@@ -691,6 +791,318 @@ pub fn run() -> ExitCode {
                 _ => ("× Latch", "latch daemon çalışmıyor", "stopped"),
             };
             println!("{{\"text\":\"{text}\",\"tooltip\":\"{tooltip}\",\"class\":\"{class}\"}}");
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+fn run_doctor(config_path: Option<&Path>) -> ExitCode {
+    println!(
+        "=== Latch Canli Teshis Araci (T4) — v{} ===",
+        env!("CARGO_PKG_VERSION")
+    );
+    let mut issues = 0_usize;
+
+    let wayland_ok = std::env::var("WAYLAND_DISPLAY")
+        .ok()
+        .is_some_and(|v| !v.is_empty());
+    println!(
+        "[{}] Wayland oturumu : {}",
+        if wayland_ok { "OK" } else { "UYARI" },
+        std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "tanimli degil".into())
+    );
+    if !wayland_ok {
+        issues += 1;
+    }
+
+    match niri_socket_path() {
+        Some(sock) => {
+            let ws = query_niri_workspace_count();
+            println!(
+                "[{}] Niri IPC (L2)   : {} (calisma alani: {})",
+                if ws.is_some() { "OK" } else { "UYARI" },
+                sock.display(),
+                ws.map(|n| n.to_string())
+                    .unwrap_or_else(|| "yanit yok".into())
+            );
+        }
+        None => println!("[BILGI] Niri IPC (L2) : NIRI_SOCKET ayarli degil"),
+    }
+
+    let pam_exists = Path::new("/etc/pam.d/latch").is_file();
+    println!(
+        "[{}] PAM profili     : /etc/pam.d/latch ({})",
+        if pam_exists { "OK" } else { "UYARI" },
+        if pam_exists { "mevcut" } else { "bulunamadi" }
+    );
+    if !pam_exists {
+        issues += 1;
+    }
+
+    for bin in [
+        "latch",
+        "latchctl",
+        "latch-lock",
+        "latch-watchdog",
+        "latch-editor",
+    ] {
+        let resolved = resolve_sibling_binary(bin);
+        let found = resolved.is_file() || Path::new("/usr/local/bin").join(bin).is_file();
+        println!(
+            "[{}] Ikili modul     : {bin:<15} -> {}",
+            if found { "OK" } else { "HATA" },
+            resolved.display()
+        );
+        if !found {
+            issues += 1;
+        }
+    }
+
+    match load_config_with_migration(config_path) {
+        Ok((cfg, path, _)) => match cfg.validate() {
+            Ok(()) => {
+                println!(
+                    "[OK] Yapilandirma    : {} (sema v{})",
+                    path.map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "yerlesik varsayilan".into()),
+                    cfg.schema_version
+                );
+                let pretest = verify_pretest_state(&cfg, &default_state_path());
+                let pretest_ok = !matches!(pretest, PretestStatus::Required(_));
+                println!(
+                    "[{}] Zorunlu On-Test : {}",
+                    if pretest_ok { "OK" } else { "UYARI" },
+                    if pretest_ok {
+                        "onayli"
+                    } else {
+                        "gerekli (`latch test`)"
+                    }
+                );
+                if !pretest_ok {
+                    issues += 1;
+                }
+            }
+            Err(errs) => {
+                println!("[HATA] Yapilandirma  : {}", errs.join("; "));
+                issues += 1;
+            }
+        },
+        Err(err) => {
+            println!("[HATA] Yapilandirma  : {err}");
+            issues += 1;
+        }
+    }
+
+    let mut sampler = CpuSampler::default();
+    let perf = sampler.sample();
+    println!(
+        "[OK] Sistem Radari   : RAM {}/{} MB, latchctl RSS {} KB (D1)",
+        perf.ram_used_mb, perf.ram_total_mb, perf.process_rss_kb
+    );
+
+    let (cf, cb) = cache_stats(&default_cache_dir());
+    println!(
+        "[OK] Onbellek (T3)   : {} dosya, {} KB ({})",
+        cf,
+        cb / 1024,
+        default_cache_dir().display()
+    );
+
+    let daemon_ok = send_daemon_command("status").is_ok();
+    println!(
+        "[{}] Daemon IPC      : {}",
+        if daemon_ok { "OK" } else { "BILGI" },
+        if daemon_ok { "aktif" } else { "calismiyor" }
+    );
+
+    println!("\nSonuc: {} sorun tespit edildi.", issues);
+    if issues == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn handle_notes_action(action: NotesAction) -> ExitCode {
+    let path = default_notes_path();
+    match action {
+        NotesAction::List => match load_door_notes(&path) {
+            Ok(notes) if notes.is_empty() => {
+                println!("Kapiya birakilmis not yok.");
+                ExitCode::SUCCESS
+            }
+            Ok(notes) => {
+                for (i, n) in notes.iter().enumerate() {
+                    println!("{}. [{}] {}: {}", i + 1, n.timestamp, n.author, n.message);
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::FAILURE
+            }
+        },
+        NotesAction::Add { message, author } => match append_door_note(&path, &author, &message) {
+            Ok(total) => {
+                append_audit_event(
+                    &default_audit_path(),
+                    "DOOR_NOTE",
+                    &format!("total={total}"),
+                );
+                println!("Not kapiya birakildi (toplam: {total}).");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::FAILURE
+            }
+        },
+        NotesAction::Clear => match clear_door_notes(&path) {
+            Ok(()) => {
+                println!("Tum kapi notlari temizlendi.");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::FAILURE
+            }
+        },
+    }
+}
+
+fn handle_services_action(action: ServicesAction) -> ExitCode {
+    match action {
+        ServicesAction::List { config } => {
+            let (cfg, _) = match load_config(config.as_deref()) {
+                Ok(res) => res,
+                Err(err) => {
+                    eprintln!("{err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if cfg.live.services.is_empty() {
+                println!(
+                    "Tanimli canli servis yok (config.toml icinde [[live.services]] ekleyin)."
+                );
+                return ExitCode::SUCCESS;
+            }
+            for s in query_services(&cfg.live.services) {
+                println!(
+                    " {} {:<14} ({}) [{}]",
+                    if s.active { "●" } else { "○" },
+                    s.name,
+                    s.unit,
+                    if s.allow_toggle {
+                        "degistirilebilir"
+                    } else {
+                        "salt-okunur"
+                    }
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        ServicesAction::Toggle { name, config } => {
+            let (cfg, _) = match load_config(config.as_deref()) {
+                Ok(res) => res,
+                Err(err) => {
+                    eprintln!("{err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let Some(item) = cfg
+                .live
+                .services
+                .iter()
+                .find(|s| s.name.eq_ignore_ascii_case(&name) || s.unit == name)
+            else {
+                eprintln!("Servis bulunamadi: {name}");
+                return ExitCode::FAILURE;
+            };
+            match toggle_service(item) {
+                Ok(active) => {
+                    println!(
+                        "{} ({}) -> {}",
+                        item.name,
+                        item.unit,
+                        if active { "AKTIF" } else { "DURDURULDU" }
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("{err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        ServicesAction::Ensure { config } => {
+            let (cfg, _) = match load_config(config.as_deref()) {
+                Ok(res) => res,
+                Err(err) => {
+                    eprintln!("{err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if cfg.live.pre_session_services.is_empty() {
+                println!("P4 oturum oncesi servis listesi bos.");
+                return ExitCode::SUCCESS;
+            }
+            for (unit, res) in ensure_pre_session_services(&cfg.live.pre_session_services) {
+                match res {
+                    Ok(true) => println!("[BASLATILDI] {unit}"),
+                    Ok(false) => println!("[AKTIF]      {unit}"),
+                    Err(err) => eprintln!("[HATA]       {unit}: {err}"),
+                }
+            }
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+fn handle_cache_action(action: CacheAction) -> ExitCode {
+    let dir = default_cache_dir();
+    match action {
+        CacheAction::Status => {
+            let (count, bytes) = cache_stats(&dir);
+            println!("Onbellek dizini: {}", dir.display());
+            println!("Dosya / Boyut  : {} dosya ({} KB)", count, bytes / 1024);
+            ExitCode::SUCCESS
+        }
+        CacheAction::Clear => match clear_cache(&dir) {
+            Ok(removed) => {
+                println!("Onbellek temizlendi ({removed} dosya silindi).");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::FAILURE
+            }
+        },
+    }
+}
+
+fn handle_niri_action(action: NiriAction) -> ExitCode {
+    match action {
+        NiriAction::Status => match niri_socket_path() {
+            Some(sock) => {
+                println!("Niri soketi     : {}", sock.display());
+                match query_niri_workspace_count() {
+                    Some(ws) => {
+                        println!("Calisma alanlari: {ws} aktif");
+                        ExitCode::SUCCESS
+                    }
+                    None => {
+                        eprintln!("Niri IPC yanit vermedi.");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            None => {
+                eprintln!("NIRI_SOCKET ortam degiskeni tanimli degil.");
+                ExitCode::FAILURE
+            }
+        },
+        NiriAction::Snippet => {
+            print!("{}", generate_niri_snippet());
             ExitCode::SUCCESS
         }
     }

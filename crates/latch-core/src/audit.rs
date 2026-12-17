@@ -66,7 +66,7 @@ fn trim_log(path: &Path) {
     let _ = fs::write(path, trimmed);
 }
 
-fn now_utc_iso8601() -> String {
+pub fn now_utc_iso8601() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())

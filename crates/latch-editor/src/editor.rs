@@ -1292,6 +1292,7 @@ impl EditorApp {
                 dev_timeout_ratio: None,
                 grace_ratio,
                 status_override,
+                live: None,
             };
             if let Some(preview) =
                 render_lock_frame_with_fx(&self.assets, &view, &self.config.effects, &fx)
