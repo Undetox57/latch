@@ -2,6 +2,7 @@ mod auth_worker;
 mod lock;
 
 use clap::Parser;
+use latch_core::experience::{CamouflageMode, InteractiveMode, SoundProfile};
 use latch_core::intelligence::{
     EffectiveContext, active_profile_path, find_simulation, load_active_profile,
     resolve_effective_config,
@@ -29,18 +30,26 @@ struct Cli {
     grace: u64,
     #[arg(long)]
     steel: bool,
-    /// Gecici efekt on ayari (none, crt, vhs, chromatic, frost)
     #[arg(long)]
     preset: Option<String>,
-    /// Gecici prosedurel arka plan (off, aurora, grid, starfield, wave)
     #[arg(long)]
     backdrop: Option<String>,
-    /// G9: Belirli bir tema profiliyle kilitle
     #[arg(long)]
     profile: Option<String>,
-    /// M4: Gomulu simulasyon profiliyle kilitle
     #[arg(long)]
     sim: Option<String>,
+    /// G6: Kamufle modu (off, windows_update, fake_terminal, signal_lost)
+    #[arg(long)]
+    camouflage: Option<String>,
+    /// G7: Etkilesimli kilit kipi (password, safe_dial, piano, pattern, rhythm)
+    #[arg(long)]
+    mode: Option<String>,
+    /// G5: Ses profili (off, mechanical, retro, subtle)
+    #[arg(long)]
+    sound: Option<String>,
+    /// G10: Dogrudan Masa Saati / Ambient kipinde baslat
+    #[arg(long)]
+    ambient: bool,
     #[arg(long, hide = true)]
     simulate_crash: bool,
     #[arg(long, hide = true)]
@@ -149,21 +158,38 @@ fn main() -> ExitCode {
 
         if let Some(raw_preset) = cli.preset.as_deref() {
             let Some(preset) = EffectPreset::parse(raw_preset) else {
-                eprintln!(
-                    "Gecersiz --preset degeri: {raw_preset} (beklenen: none, crt, vhs, chromatic, frost)"
-                );
+                eprintln!("Gecersiz --preset degeri: {raw_preset}");
                 return ExitCode::FAILURE;
             };
             cfg.effects.preset = preset;
         }
         if let Some(raw_backdrop) = cli.backdrop.as_deref() {
             let Some(backdrop) = ProceduralBackdrop::parse(raw_backdrop) else {
-                eprintln!(
-                    "Gecersiz --backdrop degeri: {raw_backdrop} (beklenen: off, aurora, grid, starfield, wave)"
-                );
+                eprintln!("Gecersiz --backdrop degeri: {raw_backdrop}");
                 return ExitCode::FAILURE;
             };
             cfg.effects.procedural_backdrop = backdrop;
+        }
+        if let Some(raw_camo) = cli.camouflage.as_deref() {
+            let Some(camo) = CamouflageMode::parse(raw_camo) else {
+                eprintln!("Gecersiz --camouflage degeri: {raw_camo}");
+                return ExitCode::FAILURE;
+            };
+            cfg.experience.camouflage = camo;
+        }
+        if let Some(raw_mode) = cli.mode.as_deref() {
+            let Some(mode) = InteractiveMode::parse(raw_mode) else {
+                eprintln!("Gecersiz --mode degeri: {raw_mode}");
+                return ExitCode::FAILURE;
+            };
+            cfg.experience.interactive_mode = mode;
+        }
+        if let Some(raw_sound) = cli.sound.as_deref() {
+            let Some(sound) = SoundProfile::parse(raw_sound) else {
+                eprintln!("Gecersiz --sound degeri: {raw_sound}");
+                return ExitCode::FAILURE;
+            };
+            cfg.experience.sound_profile = sound;
         }
     }
 
@@ -172,6 +198,7 @@ fn main() -> ExitCode {
         grace_secs: if cli.steel { 0 } else { cli.grace },
         steel_mode: cli.steel,
         simulated_battery,
+        start_ambient: !cli.steel && cli.ambient,
     };
 
     match lock::run_lock(cfg, options) {

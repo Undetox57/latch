@@ -23,16 +23,16 @@
 - [x] **K7** — Temiz Kilit Katmanı (`ext-session-lock-v1` güvenli oturum kilidi)
 
 ## G — Görünüş, Ses ve Deneyim (G1–G11)
-- [ ] **G1** — Derinlik Maskesi (saat/widget'ları duvar kağıdı ön planının arkasına alma)
-- [ ] **G2** — Görünmez Giriş Yöntemleri (duvar kağıdında gizli tıklama noktaları, gizli kısayollar)
+- [x] **G1** — Derinlik Maskesi (saat/widget'ları duvar kağıdı ön planının arkasına alma)
+- [x] **G2** — Görünmez Giriş Yöntemleri (duvar kağıdında gizli tıklama noktaları, gizli kısayollar)
 - [x] **G3** — Duruma Tepki Veren Efektler (VHS, CRT, renk sapması, blur, hata glitch'i)
 - [x] **G4** — Açılış / Geçiş Animasyonları
-- [ ] **G5** — İşitsel Özelleştirme (mekanik klavye, kasa kadranı, retro hata sesleri)
-- [ ] **G6** — Kamufle Modu (sahte Windows güncellemesi, sahte terminal, arıza ekranı)
-- [ ] **G7** — Mekanik / İnteraktif Kilit Widget'ları (çelik kasa kadranı, piyano tuşları, desen, ritim)
+- [x] **G5** — İşitsel Özelleştirme (mekanik klavye, kasa kadranı, retro hata sesleri)
+- [x] **G6** — Kamufle Modu (sahte Windows güncellemesi, sahte terminal, arıza ekranı)
+- [x] **G7** — Mekanik / İnteraktif Kilit Widget'ları (çelik kasa kadranı, piyano tuşları, desen, ritim)
 - [x] **G8** — Koşula Göre Tema Geçişi (saat, pil, ağ durumuna göre otomatik geçiş)
 - [x] **G9** — Profil Tabanlı Tema Geçişi (ev, ofis, gece, oyun)
-- [ ] **G10** — Masa Saati / Ambient Modu
+- [x] **G10** — Masa Saati / Ambient Modu
 - [x] **G11** — Prosedürel Canlı Arka Planlar
 
 ## D — Donanım, Performans ve Fiziksel Dünya (D1–D7)
@@ -93,9 +93,9 @@
 - [x] **F6** — Sıfır Bulut ve Tam Özgür Paylaşım
 
 ## L — Linux, Wayland ve Niri Entegrasyonu (L1–L5)
-- [ ] **L1** — Kademeli Grafik Motoru (Vulkan → OpenGL ES → CPU `tiny-skia`)
+- [x] **L1** — Kademeli Grafik Motoru (Vulkan → OpenGL ES → CPU `tiny-skia`)
 - [x] **L2** — Sıfır Yüklü Sistem Veri Köprüsü (D-Bus / Niri IPC)
-- [ ] **L3** — `greetd` Entegrasyonu
+- [x] **L3** — `greetd` Entegrasyonu
 - [x] **L4** — `latchctl` & Niri Entegrasyonu
 - [x] **L5** — Ekran Tak-Çıkar (Hotplug) Güvenlik Zırhı
 

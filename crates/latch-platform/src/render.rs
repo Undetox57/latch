@@ -3,6 +3,9 @@ use crate::bitmap_font::{draw_centered_bitmap_text, draw_left_bitmap_text};
 use crate::effects::{
     FrameFxState, apply_post_effects, blur_pixmap_in_place, render_procedural_backdrop,
 };
+use crate::experience_render::{
+    ExperienceView, draw_camouflage_overlay, draw_interactive_panel, render_ambient_frame,
+};
 use crate::sysinfo::{PerfSnapshot, ServiceState};
 #[cfg(feature = "fonts")]
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
@@ -10,6 +13,7 @@ use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
 use image::RgbaImage;
 #[cfg(feature = "wallpaper")]
 use image::imageops::{FilterType, crop_imm, resize};
+use latch_core::experience::{CamouflageMode, InteractiveMode};
 use latch_core::live::MultiMonitorMode;
 use latch_core::{EffectsConfig, LatchConfig, ProceduralBackdrop, ThemeConfig};
 #[cfg(feature = "fonts")]
@@ -28,6 +32,8 @@ pub enum VisualState {
 pub struct RenderAssets {
     #[cfg(feature = "wallpaper")]
     wallpaper: Option<RgbaImage>,
+    #[cfg(feature = "wallpaper")]
+    depth_mask: Option<RgbaImage>,
     #[cfg(feature = "fonts")]
     font: Option<FontArc>,
     default_effects: EffectsConfig,
@@ -58,6 +64,8 @@ pub struct FrameView<'a> {
     pub grace_ratio: Option<f32>,
     pub status_override: Option<&'a str>,
     pub live: Option<&'a LiveHudView<'a>>,
+    pub depth_mask: Option<&'a Pixmap>,
+    pub experience: Option<&'a ExperienceView<'a>>,
 }
 
 /// K1 Celik Cekirdek (degistirilemez yedek kilit) gorunum verisi.
@@ -108,6 +116,14 @@ impl RenderAssets {
             .and_then(|path| image::open(path).ok())
             .map(|img| img.to_rgba8());
 
+        #[cfg(feature = "wallpaper")]
+        let depth_mask = config
+            .experience
+            .depth_mask_path
+            .as_deref()
+            .and_then(|path| image::open(path).ok())
+            .map(|img| img.to_rgba8());
+
         #[cfg(feature = "fonts")]
         let font = config
             .theme
@@ -123,6 +139,8 @@ impl RenderAssets {
         Self {
             #[cfg(feature = "wallpaper")]
             wallpaper,
+            #[cfg(feature = "wallpaper")]
+            depth_mask,
             #[cfg(feature = "fonts")]
             font,
             default_effects: config.effects.clone(),
@@ -139,6 +157,32 @@ impl RenderAssets {
         self.wallpaper = path
             .and_then(|p| image::open(p).ok())
             .map(|img| img.to_rgba8());
+    }
+
+    pub fn build_depth_mask(&self, width: u32, height: u32) -> Option<Pixmap> {
+        let _ = (width, height);
+        #[cfg(feature = "wallpaper")]
+        if width > 0
+            && height > 0
+            && let Some(src) = &self.depth_mask
+        {
+            let scaled = cover_resize(src, width, height);
+            let mut pm = Pixmap::new(width, height)?;
+            for (src_px, dst_px) in scaled
+                .as_raw()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(pm.data_mut().as_chunks_mut::<4>().0.iter_mut())
+            {
+                dst_px[0] = src_px[0];
+                dst_px[1] = src_px[1];
+                dst_px[2] = src_px[2];
+                dst_px[3] = src_px[3];
+            }
+            return Some(pm);
+        }
+        None
     }
 
     pub fn build_backdrop(&self, width: u32, height: u32, theme: &ThemeConfig) -> Option<Pixmap> {
@@ -398,6 +442,19 @@ pub fn render_lock_frame_with_fx(
     effects: &EffectsConfig,
     fx: &FrameFxState,
 ) -> Option<Pixmap> {
+    if let Some(exp) = view.experience
+        && exp.ambient_mode
+    {
+        return render_ambient_frame(
+            assets,
+            view.backdrop.width(),
+            view.backdrop.height(),
+            view.theme,
+            view.battery,
+            exp.elapsed_secs,
+        );
+    }
+
     let mut pixmap = view.backdrop.clone();
     let wf = pixmap.width() as f32;
     let hf = pixmap.height() as f32;
@@ -480,66 +537,111 @@ pub fn render_lock_frame_with_fx(
         }
     }
 
+    if let Some(mask) = view.depth_mask
+        && mask.width() == pixmap.width()
+        && mask.height() == pixmap.height()
+    {
+        for (m_px, dst_px) in mask
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(pixmap.data_mut().as_chunks_mut::<4>().0.iter_mut())
+        {
+            let a = f32::from(m_px[3]) / 255.0;
+            if a > 0.01 {
+                let inv = 1.0 - a;
+                dst_px[0] = (f32::from(m_px[0]) * a + f32::from(dst_px[0]) * inv).round() as u8;
+                dst_px[1] = (f32::from(m_px[1]) * a + f32::from(dst_px[1]) * inv).round() as u8;
+                dst_px[2] = (f32::from(m_px[2]) * a + f32::from(dst_px[2]) * inv).round() as u8;
+                dst_px[3] = 255;
+            }
+        }
+    }
+
+    let interactive_active = view
+        .experience
+        .is_some_and(|e| e.interactive_mode != InteractiveMode::Password);
+    let hide_card = interactive_active
+        || (view.experience.is_some_and(|e| e.invisible_input)
+            && view.dot_count == 0
+            && view.state == VisualState::Idle
+            && view.grace_ratio.is_none());
+
     let card_x = (wf - card_w) * 0.5 + fx.card_offset_x;
     let card_y = group_top + clock_block_h + fx.card_offset_y * 0.5;
 
-    let status_color = match view.state {
-        VisualState::Idle => accent,
-        VisualState::Verifying => accent,
-        VisualState::Error => danger,
-    };
-
-    if let Some(card_path) = rounded_rect(card_x, card_y, card_w, card_h, view.theme.radius_outer) {
-        fill_path(&mut pixmap, &card_path, surface);
-        let card_border = if view.state == VisualState::Error {
-            danger
-        } else {
-            border
+    if !hide_card {
+        let status_color = match view.state {
+            VisualState::Idle => accent,
+            VisualState::Verifying => accent,
+            VisualState::Error => danger,
         };
-        stroke_path(&mut pixmap, &card_path, card_border, 1.5);
-    }
 
-    draw_padlock(
-        &mut pixmap,
-        card_x + card_w * 0.5,
-        card_y + 38.0,
-        status_color,
-    );
-
-    let (label, label_rgb) = match (view.status_override, view.state) {
-        (Some(custom), VisualState::Error) => (custom, danger_rgb),
-        (Some(custom), VisualState::Verifying) => (custom, accent_rgb),
-        (Some(custom), VisualState::Idle) => (
-            custom,
-            if view.grace_ratio.is_some() {
-                accent_rgb
+        if let Some(card_path) =
+            rounded_rect(card_x, card_y, card_w, card_h, view.theme.radius_outer)
+        {
+            fill_path(&mut pixmap, &card_path, surface);
+            let card_border = if view.state == VisualState::Error {
+                danger
             } else {
-                text_secondary_rgb
-            },
-        ),
-        (None, VisualState::Idle) => (view.username, text_secondary_rgb),
-        (None, VisualState::Verifying) => ("Doğrulanıyor...", accent_rgb),
-        (None, VisualState::Error) => ("Parola hatalı", danger_rgb),
-    };
+                border
+            };
+            stroke_path(&mut pixmap, &card_path, card_border, 1.5);
+        }
 
-    #[cfg(feature = "fonts")]
-    if let Some(font) = &assets.font {
-        let label_size = if label.chars().count() > 26 {
-            13.0
-        } else {
-            15.0
-        };
-        draw_centered_text(
+        draw_padlock(
             &mut pixmap,
-            font,
-            label,
-            label_size,
             card_x + card_w * 0.5,
-            card_y + 78.0,
-            label_rgb,
-            0.95,
+            card_y + 38.0,
+            status_color,
         );
-    } else {
+
+        let (label, label_rgb) = match (view.status_override, view.state) {
+            (Some(custom), VisualState::Error) => (custom, danger_rgb),
+            (Some(custom), VisualState::Verifying) => (custom, accent_rgb),
+            (Some(custom), VisualState::Idle) => (
+                custom,
+                if view.grace_ratio.is_some() {
+                    accent_rgb
+                } else {
+                    text_secondary_rgb
+                },
+            ),
+            (None, VisualState::Idle) => (view.username, text_secondary_rgb),
+            (None, VisualState::Verifying) => ("Doğrulanıyor...", accent_rgb),
+            (None, VisualState::Error) => ("Parola hatalı", danger_rgb),
+        };
+
+        #[cfg(feature = "fonts")]
+        if let Some(font) = &assets.font {
+            let label_size = if label.chars().count() > 26 {
+                13.0
+            } else {
+                15.0
+            };
+            draw_centered_text(
+                &mut pixmap,
+                font,
+                label,
+                label_size,
+                card_x + card_w * 0.5,
+                card_y + 78.0,
+                label_rgb,
+                0.95,
+            );
+        } else {
+            draw_centered_bitmap_text(
+                &mut pixmap,
+                label,
+                2,
+                card_x + card_w * 0.5,
+                card_y + 66.0,
+                label_rgb,
+            );
+        }
+
+        #[cfg(not(feature = "fonts"))]
         draw_centered_bitmap_text(
             &mut pixmap,
             label,
@@ -548,131 +650,132 @@ pub fn render_lock_frame_with_fx(
             card_y + 66.0,
             label_rgb,
         );
-    }
 
-    #[cfg(not(feature = "fonts"))]
-    draw_centered_bitmap_text(
-        &mut pixmap,
-        label,
-        2,
-        card_x + card_w * 0.5,
-        card_y + 66.0,
-        label_rgb,
-    );
+        let pill_w = card_w - 56.0;
+        let pill_h = 46.0;
+        let pill_x = card_x + 28.0;
+        let pill_y = card_y + 98.0;
 
-    let pill_w = card_w - 56.0;
-    let pill_h = 46.0;
-    let pill_x = card_x + 28.0;
-    let pill_y = card_y + 98.0;
-
-    if let Some(pill_path) = rounded_rect(pill_x, pill_y, pill_w, pill_h, view.theme.radius_inner) {
-        fill_path(&mut pixmap, &pill_path, bg_pill);
-        let pill_border = match view.state {
-            VisualState::Error => danger,
-            VisualState::Verifying => accent,
-            VisualState::Idle if view.dot_count > 0 || view.grace_ratio.is_some() => accent,
-            VisualState::Idle => border,
-        };
-        stroke_path(&mut pixmap, &pill_path, pill_border, 1.5);
-    }
-
-    let visible_dots = view.dot_count.min(24);
-    if visible_dots > 0 {
-        let dot_r = 4.0_f32;
-        let spacing = 12.0_f32;
-        let total_w = (visible_dots as f32 - 1.0) * spacing;
-        let start_x = pill_x + (pill_w - total_w) * 0.5;
-        let center_y = pill_y + pill_h * 0.5;
-        let dot_color = match view.state {
-            VisualState::Error => danger,
-            VisualState::Verifying => text_secondary,
-            VisualState::Idle => text_primary,
-        };
-
-        for i in 0..visible_dots {
-            let cx = start_x + i as f32 * spacing;
-            if let Some(circle) = PathBuilder::from_circle(cx, center_y, dot_r) {
-                fill_path(&mut pixmap, &circle, dot_color);
-            }
+        if let Some(pill_path) =
+            rounded_rect(pill_x, pill_y, pill_w, pill_h, view.theme.radius_inner)
+        {
+            fill_path(&mut pixmap, &pill_path, bg_pill);
+            let pill_border = match view.state {
+                VisualState::Error => danger,
+                VisualState::Verifying => accent,
+                VisualState::Idle if view.dot_count > 0 || view.grace_ratio.is_some() => accent,
+                VisualState::Idle => border,
+            };
+            stroke_path(&mut pixmap, &pill_path, pill_border, 1.5);
         }
-    } else {
-        let bar_w = 28.0;
-        let bar_h = 2.0;
-        let bar_x = pill_x + (pill_w - bar_w) * 0.5;
-        let bar_y = pill_y + (pill_h - bar_h) * 0.5;
-        if let Some(bar) = rounded_rect(bar_x, bar_y, bar_w, bar_h, 1.0) {
-            fill_path(&mut pixmap, &bar, border);
-        }
-    }
 
-    let strip_w = card_w - 56.0;
-    let strip_h = 4.0;
-    let strip_x = card_x + 28.0;
-    let strip_y = card_y + card_h - 26.0;
+        let visible_dots = view.dot_count.min(24);
+        if visible_dots > 0 {
+            let dot_r = 4.0_f32;
+            let spacing = 12.0_f32;
+            let total_w = (visible_dots as f32 - 1.0) * spacing;
+            let start_x = pill_x + (pill_w - total_w) * 0.5;
+            let center_y = pill_y + pill_h * 0.5;
+            let dot_color = match view.state {
+                VisualState::Error => danger,
+                VisualState::Verifying => text_secondary,
+                VisualState::Idle => text_primary,
+            };
 
-    if let Some(track) = rounded_rect(strip_x, strip_y, strip_w, strip_h, 2.0) {
-        fill_path(&mut pixmap, &track, border);
-    }
-
-    if view.state == VisualState::Verifying && fx.verify_pulse > 0.001 {
-        let seg_w = strip_w * 0.34;
-        let travel = strip_w - seg_w;
-        let pos = ((fx.verify_pulse * std::f32::consts::TAU).sin() * 0.5 + 0.5) * travel;
-        if let Some(seg) = rounded_rect(strip_x + pos, strip_y, seg_w, strip_h, 2.0) {
-            fill_path(&mut pixmap, &seg, accent);
-        }
-    } else {
-        let fill_ratio = match (view.state, view.dev_timeout_ratio, view.grace_ratio) {
-            (VisualState::Error, _, _) => 1.0,
-            (VisualState::Verifying, _, _) => 0.55,
-            (VisualState::Idle, Some(r), _) => r.clamp(0.0, 1.0),
-            (VisualState::Idle, None, Some(g)) => g.clamp(0.0, 1.0),
-            (VisualState::Idle, None, None) => {
-                if view.dot_count > 0 {
-                    (view.dot_count as f32 / 12.0).clamp(0.15, 1.0)
-                } else {
-                    0.0
+            for i in 0..visible_dots {
+                let cx = start_x + i as f32 * spacing;
+                if let Some(circle) = PathBuilder::from_circle(cx, center_y, dot_r) {
+                    fill_path(&mut pixmap, &circle, dot_color);
                 }
             }
-        };
-
-        if fill_ratio > 0.01
-            && let Some(active) = rounded_rect(
-                strip_x,
-                strip_y,
-                (strip_w * fill_ratio).max(6.0),
-                strip_h,
-                2.0,
-            )
-        {
-            fill_path(&mut pixmap, &active, status_color);
+        } else {
+            let bar_w = 28.0;
+            let bar_h = 2.0;
+            let bar_x = pill_x + (pill_w - bar_w) * 0.5;
+            let bar_y = pill_y + (pill_h - bar_h) * 0.5;
+            if let Some(bar) = rounded_rect(bar_x, bar_y, bar_w, bar_h, 1.0) {
+                fill_path(&mut pixmap, &bar, border);
+            }
         }
-    }
 
-    if view.caps_lock {
-        let badge_w = 154.0_f32.min(card_w);
-        let badge_h = 28.0;
-        let badge_x = (wf - badge_w) * 0.5 + fx.card_offset_x;
-        let badge_y = card_y + card_h + 14.0;
-        if badge_y + badge_h <= hf - 8.0
-            && let Some(badge) =
-                rounded_rect(badge_x, badge_y, badge_w, badge_h, view.theme.radius_inner)
-        {
-            fill_path(&mut pixmap, &badge, surface);
-            stroke_path(&mut pixmap, &badge, accent, 1.2);
-            #[cfg(feature = "fonts")]
-            if let Some(font) = &assets.font {
-                draw_centered_text(
-                    &mut pixmap,
-                    font,
-                    "CAPS LOCK AÇIK",
-                    12.5,
-                    badge_x + badge_w * 0.5,
-                    badge_y + 18.5,
-                    accent_rgb,
-                    0.96,
-                );
-            } else {
+        let strip_w = card_w - 56.0;
+        let strip_h = 4.0;
+        let strip_x = card_x + 28.0;
+        let strip_y = card_y + card_h - 26.0;
+
+        if let Some(track) = rounded_rect(strip_x, strip_y, strip_w, strip_h, 2.0) {
+            fill_path(&mut pixmap, &track, border);
+        }
+
+        if view.state == VisualState::Verifying && fx.verify_pulse > 0.001 {
+            let seg_w = strip_w * 0.34;
+            let travel = strip_w - seg_w;
+            let pos = ((fx.verify_pulse * std::f32::consts::TAU).sin() * 0.5 + 0.5) * travel;
+            if let Some(seg) = rounded_rect(strip_x + pos, strip_y, seg_w, strip_h, 2.0) {
+                fill_path(&mut pixmap, &seg, accent);
+            }
+        } else {
+            let fill_ratio = match (view.state, view.dev_timeout_ratio, view.grace_ratio) {
+                (VisualState::Error, _, _) => 1.0,
+                (VisualState::Verifying, _, _) => 0.55,
+                (VisualState::Idle, Some(r), _) => r.clamp(0.0, 1.0),
+                (VisualState::Idle, None, Some(g)) => g.clamp(0.0, 1.0),
+                (VisualState::Idle, None, None) => {
+                    if view.dot_count > 0 {
+                        (view.dot_count as f32 / 12.0).clamp(0.15, 1.0)
+                    } else {
+                        0.0
+                    }
+                }
+            };
+
+            if fill_ratio > 0.01
+                && let Some(active) = rounded_rect(
+                    strip_x,
+                    strip_y,
+                    (strip_w * fill_ratio).max(6.0),
+                    strip_h,
+                    2.0,
+                )
+            {
+                fill_path(&mut pixmap, &active, status_color);
+            }
+        }
+
+        if view.caps_lock {
+            let badge_w = 154.0_f32.min(card_w);
+            let badge_h = 28.0;
+            let badge_x = (wf - badge_w) * 0.5 + fx.card_offset_x;
+            let badge_y = card_y + card_h + 14.0;
+            if badge_y + badge_h <= hf - 8.0
+                && let Some(badge) =
+                    rounded_rect(badge_x, badge_y, badge_w, badge_h, view.theme.radius_inner)
+            {
+                fill_path(&mut pixmap, &badge, surface);
+                stroke_path(&mut pixmap, &badge, accent, 1.2);
+                #[cfg(feature = "fonts")]
+                if let Some(font) = &assets.font {
+                    draw_centered_text(
+                        &mut pixmap,
+                        font,
+                        "CAPS LOCK AÇIK",
+                        12.5,
+                        badge_x + badge_w * 0.5,
+                        badge_y + 18.5,
+                        accent_rgb,
+                        0.96,
+                    );
+                } else {
+                    draw_centered_bitmap_text(
+                        &mut pixmap,
+                        "CAPS LOCK ACIK",
+                        1,
+                        badge_x + badge_w * 0.5,
+                        badge_y + 10.0,
+                        accent_rgb,
+                    );
+                }
+                #[cfg(not(feature = "fonts"))]
                 draw_centered_bitmap_text(
                     &mut pixmap,
                     "CAPS LOCK ACIK",
@@ -682,16 +785,11 @@ pub fn render_lock_frame_with_fx(
                     accent_rgb,
                 );
             }
-            #[cfg(not(feature = "fonts"))]
-            draw_centered_bitmap_text(
-                &mut pixmap,
-                "CAPS LOCK ACIK",
-                1,
-                badge_x + badge_w * 0.5,
-                badge_y + 10.0,
-                accent_rgb,
-            );
         }
+    } else if let Some(exp) = view.experience
+        && interactive_active
+    {
+        draw_interactive_panel(&mut pixmap, assets, view.theme, exp, surface, border);
     }
 
     if let Some(live) = view.live {
@@ -699,6 +797,13 @@ pub fn render_lock_frame_with_fx(
     }
 
     apply_post_effects(&mut pixmap, effects, view.theme, fx);
+
+    if let Some(exp) = view.experience
+        && exp.camouflage != CamouflageMode::Off
+        && !exp.camouflage_revealed
+    {
+        draw_camouflage_overlay(&mut pixmap, assets, exp.camouflage, exp.elapsed_secs);
+    }
 
     Some(pixmap)
 }
@@ -1421,7 +1526,7 @@ fn draw_live_hud(
     }
 }
 
-fn draw_ui_centered(
+pub(crate) fn draw_ui_centered(
     pixmap: &mut Pixmap,
     assets: &RenderAssets,
     text: &str,
@@ -1440,7 +1545,7 @@ fn draw_ui_centered(
     draw_centered_bitmap_text(pixmap, text, scale, cx, baseline_y - px_size * 0.55, rgb);
 }
 
-fn draw_ui_left(
+pub(crate) fn draw_ui_left(
     pixmap: &mut Pixmap,
     assets: &RenderAssets,
     text: &str,

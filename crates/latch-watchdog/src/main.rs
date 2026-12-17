@@ -34,6 +34,14 @@ struct Cli {
     profile: Option<String>,
     #[arg(long)]
     sim: Option<String>,
+    #[arg(long)]
+    camouflage: Option<String>,
+    #[arg(long)]
+    mode: Option<String>,
+    #[arg(long)]
+    sound: Option<String>,
+    #[arg(long)]
+    ambient: bool,
     #[arg(long, hide = true)]
     simulate_crash: bool,
 }
@@ -106,6 +114,18 @@ fn spawn_lock(
         }
         if let Some(sim) = &cli.sim {
             cmd.arg("--sim").arg(sim);
+        }
+        if let Some(camo) = &cli.camouflage {
+            cmd.arg("--camouflage").arg(camo);
+        }
+        if let Some(mode) = &cli.mode {
+            cmd.arg("--mode").arg(mode);
+        }
+        if let Some(sound) = &cli.sound {
+            cmd.arg("--sound").arg(sound);
+        }
+        if cli.ambient {
+            cmd.arg("--ambient");
         }
     }
     if allow_simulate && cli.simulate_crash {

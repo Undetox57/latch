@@ -4,6 +4,11 @@ use clap::{Parser, Subcommand};
 use daemon::DaemonOptions;
 use latch_core::audit::{append_audit_event, default_audit_path, read_recent_audit_events};
 use latch_core::auth::{authenticate_current_user, current_username, resolve_pam_service};
+use latch_core::experience::{
+    InteractiveMode, clear_interactive_secrets, default_interactive_path, interactive_status,
+    normalize_pattern, normalize_piano_notes, normalize_rhythm_pattern, normalize_safe_combo,
+    set_interactive_secret,
+};
 use latch_core::intelligence::{
     active_profile_path, builtin_simulations, load_active_profile, save_active_profile,
 };
@@ -28,6 +33,10 @@ use latch_core::{
     resolve_sibling_binary,
 };
 use latch_platform::cache::{cache_stats, clear_cache};
+use latch_platform::graphics::probe_graphics_backend;
+use latch_platform::greetd::{
+    authenticate_and_start_greetd_session, check_greetd_environment, generate_greetd_config,
+};
 use latch_platform::ipc::{notify_waybar, send_daemon_command};
 use latch_platform::sysinfo::{
     CpuSampler, ensure_pre_session_services, generate_niri_snippet, niri_socket_path,
@@ -182,6 +191,38 @@ enum CacheAction {
 }
 
 #[derive(Subcommand)]
+enum InteractiveAction {
+    /// Tanimli etkilesimli kilit kombinasyonlarinin durumunu gosterir (G7)
+    Status,
+    /// Celik kasa kadrani kombinasyonu belirler (ornek: 12-34-8)
+    SetSafe { combo: String },
+    /// Piyano nota dizisi belirler (ornek: C-E-G-B)
+    SetPiano { notes: String },
+    /// 3x3 desen kilidi belirler (ornek: 1-2-5-8-9)
+    SetPattern { pattern: String },
+    /// Ritim deseni belirler (ornek: M-S-S-L)
+    SetRhythm { rhythm: String },
+    /// Tum etkilesimli kilit kombinasyonlarini temizler
+    Clear,
+}
+
+#[derive(Subcommand)]
+enum GreetdAction {
+    /// greetd kurulum ve GREETD_SOCK durumunu kontrol eder (L3)
+    Status,
+    /// /etc/greetd/config.toml icin hazir Latch + Niri yapilandirmasi uretir (L3)
+    Snippet {
+        #[arg(long, default_value = "niri-session")]
+        session: String,
+    },
+    /// greetd oturum acma koprusu (GREETD_SOCK uzerinden kimlik dogrulayip oturum baslatir)
+    Login {
+        #[arg(long, default_value = "niri-session")]
+        session: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum NiriAction {
     /// Niri IPC baglantisini ve calisma alanlarini canli sorgular (L2)
     Status,
@@ -251,6 +292,16 @@ enum Commands {
         #[command(subcommand)]
         action: CacheAction,
     },
+    /// Mekanik ve etkilesimli kilit kombinasyonlarini yonetir (G7)
+    Interactive {
+        #[command(subcommand)]
+        action: InteractiveAction,
+    },
+    /// greetd acilis oturum ekrani entegrasyonu (L3)
+    Greetd {
+        #[command(subcommand)]
+        action: GreetdAction,
+    },
     /// Niri IPC durumu ve config.kdl entegrasyon blogu (L2, L4)
     Niri {
         #[command(subcommand)]
@@ -289,6 +340,18 @@ enum Commands {
         profile: Option<String>,
         #[arg(long)]
         sim: Option<String>,
+        /// G6: Kamufle modu (off, windows_update, fake_terminal, signal_lost)
+        #[arg(long)]
+        camouflage: Option<String>,
+        /// G7: Etkilesimli kilit kipi (password, safe_dial, piano, pattern, rhythm)
+        #[arg(long)]
+        mode: Option<String>,
+        /// G5: Ses profili (off, mechanical, retro, subtle)
+        #[arg(long)]
+        sound: Option<String>,
+        /// G10: Dogrudan Masa Saati / Ambient kipinde baslat
+        #[arg(long)]
+        ambient: bool,
         #[arg(long, hide = true)]
         simulate_crash: bool,
     },
@@ -481,6 +544,16 @@ pub fn run() -> ExitCode {
                 cfg.rules.len(),
                 cfg.simulations.len() + builtin_simulations().len()
             );
+            let gfx = probe_graphics_backend(cfg.experience.graphics_backend);
+            println!(
+                "Deneyim (G)  : ses={}, kamufle={}, kip={}, ambient={} sn, gizli_bolge={}",
+                cfg.experience.sound_profile.label(),
+                cfg.experience.camouflage.label(),
+                cfg.experience.interactive_mode.label(),
+                cfg.experience.ambient_after_seconds,
+                cfg.experience.secret_zones.len()
+            );
+            println!("Grafik (L1)  : {}", gfx.summary);
             println!(
                 "Dinamik FPS  : {} FPS, {} sn sonra 0 FPS uyku (D2)",
                 cfg.performance.max_fps, cfg.performance.idle_drop_seconds
@@ -591,6 +664,8 @@ pub fn run() -> ExitCode {
         Commands::Notes { action } => handle_notes_action(action),
         Commands::Services { action } => handle_services_action(action),
         Commands::Cache { action } => handle_cache_action(action),
+        Commands::Interactive { action } => handle_interactive_action(action),
+        Commands::Greetd { action } => handle_greetd_action(action),
         Commands::Niri { action } => handle_niri_action(action),
         Commands::Simulations { config } => {
             let (cfg, _) = match load_config(config.as_deref()) {
@@ -659,6 +734,10 @@ pub fn run() -> ExitCode {
             backdrop,
             profile,
             sim,
+            camouflage,
+            mode,
+            sound,
+            ambient,
             simulate_crash,
         } => {
             if !steel {
@@ -709,6 +788,18 @@ pub fn run() -> ExitCode {
             }
             if let Some(s) = sim {
                 cmd.arg("--sim").arg(s);
+            }
+            if let Some(c) = camouflage {
+                cmd.arg("--camouflage").arg(c);
+            }
+            if let Some(m) = mode {
+                cmd.arg("--mode").arg(m);
+            }
+            if let Some(snd) = sound {
+                cmd.arg("--sound").arg(snd);
+            }
+            if ambient {
+                cmd.arg("--ambient");
             }
             if simulate_crash {
                 cmd.arg("--simulate-crash");
@@ -906,6 +997,16 @@ fn run_doctor(config_path: Option<&Path>) -> ExitCode {
         cf,
         cb / 1024,
         default_cache_dir().display()
+    );
+
+    let gfx = probe_graphics_backend(latch_core::experience::GraphicsTier::Auto);
+    println!("[OK] Grafik (L1)     : {}", gfx.summary);
+    let greetd = check_greetd_environment();
+    println!(
+        "[BILGI] greetd (L3)  : kurulu={}, ayar={}, soket={}",
+        greetd.binary_installed,
+        greetd.config_exists,
+        greetd.active_socket.is_some()
     );
 
     let daemon_ok = send_daemon_command("status").is_ok();
@@ -1603,4 +1704,164 @@ fn read_password_hidden(prompt: &str) -> io::Result<String> {
         input.pop();
     }
     Ok(input)
+}
+
+fn handle_interactive_action(action: InteractiveAction) -> ExitCode {
+    let path = default_interactive_path();
+    match action {
+        InteractiveAction::Status => match interactive_status(&path) {
+            Ok(st) => {
+                println!("Etkilesimli kilit dosyasi: {}", path.display());
+                println!(
+                    "  Kasa Kadrani : {}",
+                    if st.has_safe_dial { "TANIMLI" } else { "Yok" }
+                );
+                println!(
+                    "  Piyano       : {}",
+                    if st.has_piano { "TANIMLI" } else { "Yok" }
+                );
+                println!(
+                    "  Desen (3x3)  : {}",
+                    if st.has_pattern { "TANIMLI" } else { "Yok" }
+                );
+                println!(
+                    "  Ritim        : {}",
+                    if st.has_rhythm { "TANIMLI" } else { "Yok" }
+                );
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::FAILURE
+            }
+        },
+        InteractiveAction::SetSafe { combo } => match normalize_safe_combo(&combo)
+            .and_then(|norm| set_interactive_secret(InteractiveMode::SafeDial, &norm, &path))
+        {
+            Ok(()) => {
+                println!(
+                    "Kasa kadrani kombinasyonu kaydedildi (test: `latch lock --mode safe_dial --dev-timeout 20`)."
+                );
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::FAILURE
+            }
+        },
+        InteractiveAction::SetPiano { notes } => match normalize_piano_notes(&notes)
+            .and_then(|norm| set_interactive_secret(InteractiveMode::Piano, &norm, &path))
+        {
+            Ok(()) => {
+                println!(
+                    "Piyano nota dizisi kaydedildi (test: `latch lock --mode piano --dev-timeout 20`)."
+                );
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::FAILURE
+            }
+        },
+        InteractiveAction::SetPattern { pattern } => match normalize_pattern(&pattern)
+            .and_then(|norm| set_interactive_secret(InteractiveMode::Pattern, &norm, &path))
+        {
+            Ok(()) => {
+                println!(
+                    "3x3 desen kaydedildi (test: `latch lock --mode pattern --dev-timeout 20`)."
+                );
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::FAILURE
+            }
+        },
+        InteractiveAction::SetRhythm { rhythm } => match normalize_rhythm_pattern(&rhythm)
+            .and_then(|norm| set_interactive_secret(InteractiveMode::Rhythm, &norm, &path))
+        {
+            Ok(()) => {
+                println!(
+                    "Ritim deseni kaydedildi (test: `latch lock --mode rhythm --dev-timeout 20`)."
+                );
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::FAILURE
+            }
+        },
+        InteractiveAction::Clear => match clear_interactive_secrets(&path) {
+            Ok(()) => {
+                println!("Tum etkilesimli kilit kombinasyonlari temizlendi.");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::FAILURE
+            }
+        },
+    }
+}
+
+fn handle_greetd_action(action: GreetdAction) -> ExitCode {
+    match action {
+        GreetdAction::Status => {
+            let st = check_greetd_environment();
+            println!(
+                "greetd kurulu : {}",
+                if st.binary_installed { "evet" } else { "hayir" }
+            );
+            println!(
+                "greetd ayari  : {}",
+                if st.config_exists {
+                    "/etc/greetd/config.toml"
+                } else {
+                    "yok"
+                }
+            );
+            println!(
+                "GREETD_SOCK   : {}",
+                st.active_socket
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "aktif degil".into())
+            );
+            ExitCode::SUCCESS
+        }
+        GreetdAction::Snippet { session } => {
+            print!("{}", generate_greetd_config(&session));
+            ExitCode::SUCCESS
+        }
+        GreetdAction::Login { session } => {
+            let st = check_greetd_environment();
+            let Some(sock) = st.active_socket else {
+                eprintln!(
+                    "Hata: GREETD_SOCK ortam degiskeni yok; bu komut greetd altinda calisir."
+                );
+                return ExitCode::FAILURE;
+            };
+            print!("Kullanici adi: ");
+            let _ = io::stdout().flush();
+            let mut user = String::new();
+            if io::stdin().lock().read_line(&mut user).is_err() {
+                return ExitCode::FAILURE;
+            }
+            let user = user.trim().to_owned();
+            let mut pass = match read_password_hidden("Parola: ") {
+                Ok(p) => p,
+                Err(_) => return ExitCode::FAILURE,
+            };
+            let cmd_parts: Vec<String> =
+                session.split_whitespace().map(ToOwned::to_owned).collect();
+            let res = authenticate_and_start_greetd_session(&sock, &user, &pass, &cmd_parts);
+            pass.zeroize();
+            match res {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("{err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+    }
 }

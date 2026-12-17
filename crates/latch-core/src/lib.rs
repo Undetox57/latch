@@ -1,6 +1,7 @@
 pub mod audit;
 pub mod auth;
 pub mod crypto;
+pub mod experience;
 pub mod intelligence;
 pub mod live;
 pub mod package;
@@ -8,6 +9,7 @@ pub mod pretest;
 pub mod recovery;
 pub mod vault;
 
+use experience::ExperienceConfig;
 use intelligence::{SimulationProfile, ThemeProfile, ThemeRule, WidgetStatesConfig};
 use live::{LiveSystemConfig, MonitorConfig};
 use serde::{Deserialize, Serialize};
@@ -15,7 +17,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA_VERSION: u32 = 5;
+pub const SCHEMA_VERSION: u32 = 6;
 
 fn default_schema_version() -> u32 {
     SCHEMA_VERSION
@@ -277,6 +279,7 @@ pub struct LatchConfig {
     pub performance: PerformanceConfig,
     pub monitors: MonitorConfig,
     pub live: LiveSystemConfig,
+    pub experience: ExperienceConfig,
     pub theme: ThemeConfig,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vars: BTreeMap<String, String>,
@@ -302,6 +305,7 @@ impl Default for LatchConfig {
             performance: PerformanceConfig::default(),
             monitors: MonitorConfig::default(),
             live: LiveSystemConfig::default(),
+            experience: ExperienceConfig::default(),
             theme: ThemeConfig::default(),
             vars: BTreeMap::new(),
             states: WidgetStatesConfig::default(),
@@ -586,6 +590,20 @@ impl LatchConfig {
         }
         if !(0.0..=1.0).contains(&self.monitors.secondary_dim) {
             errors.push("monitors.secondary_dim 0.0 ile 1.0 arasinda olmali".into());
+        }
+        if !(0.0..=1.0).contains(&self.experience.sound_volume) {
+            errors.push("experience.sound_volume 0.0 ile 1.0 arasinda olmali".into());
+        }
+        for zone in &self.experience.secret_zones {
+            if !(0.0..=1.0).contains(&zone.x)
+                || !(0.0..=1.0).contains(&zone.y)
+                || !(0.01..=0.25).contains(&zone.radius)
+            {
+                errors.push(
+                    "experience.secret_zones koordinatlari 0..1 ve yaricapi 0.01..0.25 olmali"
+                        .into(),
+                );
+            }
         }
         for svc in &self.live.services {
             if svc.name.trim().is_empty() || svc.unit.trim().is_empty() {

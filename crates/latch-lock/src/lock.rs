@@ -1,14 +1,21 @@
 use crate::auth_worker::{AuthOutcome, authenticate_isolated};
 use latch_core::audit::{append_audit_event, default_audit_path};
 use latch_core::auth::current_username;
+use latch_core::experience::{
+    CamouflageMode, InteractiveMode, SecretZoneTracker, default_interactive_path,
+    quantize_rhythm_ms, verify_interactive_secret,
+};
 use latch_core::intelligence::LockWidgetState;
 use latch_core::live::{
     MultiMonitorMode, append_door_note, default_cache_dir, default_notes_path, load_door_notes,
 };
 use latch_core::{LatchConfig, ProceduralBackdrop};
+use latch_platform::audio::{SoundCue, play_cue};
 use latch_platform::battery::{BatteryInfo, read_battery_info};
 use latch_platform::cache::{backdrop_cache_key, load_cached_backdrop, save_cached_backdrop};
 use latch_platform::effects::FrameFxState;
+use latch_platform::experience_render::ExperienceView;
+use latch_platform::graphics::probe_graphics_backend;
 use latch_platform::hooks::spawn_hook;
 use latch_platform::render::{
     FrameView, LiveHudView, RenderAssets, SteelFrameView, VisualState, current_minute_key,
@@ -56,6 +63,7 @@ pub struct LockOptions {
     pub grace_secs: u64,
     pub steel_mode: bool,
     pub simulated_battery: Option<BatteryInfo>,
+    pub start_ambient: bool,
 }
 
 struct SurfaceEntry {
@@ -67,6 +75,7 @@ struct SurfaceEntry {
     height: u32,
     configured: bool,
     backdrop: Option<Pixmap>,
+    depth_mask: Option<Pixmap>,
 }
 
 struct LatchApp {
@@ -89,6 +98,7 @@ struct LatchApp {
     audit_path: PathBuf,
     cache_dir: PathBuf,
     notes_path: PathBuf,
+    interactive_path: PathBuf,
     username: String,
     password: String,
     visual_state: VisualState,
@@ -119,6 +129,18 @@ struct LatchApp {
     toast: Option<(String, Instant)>,
     last_live_refresh: Instant,
 
+    // G2, G6, G7, G10 durumlari
+    secret_tracker: SecretZoneTracker,
+    camouflage_revealed: bool,
+    ambient_mode: bool,
+    active_interactive: InteractiveMode,
+    dial_value: u8,
+    dial_entered: Vec<u8>,
+    piano_entered: Vec<String>,
+    piano_last_key: Option<u8>,
+    pattern_entered: Vec<u8>,
+    rhythm_stamps: Vec<Instant>,
+
     started_at: Instant,
     last_activity: Instant,
     last_frame_at: Instant,
@@ -135,7 +157,9 @@ pub fn run_lock(config: LatchConfig, options: LockOptions) -> Result<(), String>
     let audit_path = default_audit_path();
     let cache_dir = default_cache_dir();
     let notes_path = default_notes_path();
+    let interactive_path = default_interactive_path();
     let username = current_username().unwrap_or_else(|_| "kullanici".into());
+    let gfx = probe_graphics_backend(config.experience.graphics_backend);
 
     let conn = Connection::connect_to_env()
         .map_err(|err| format!("Wayland baglantisi kurulamadi: {err}"))?;
@@ -171,6 +195,11 @@ pub fn run_lock(config: LatchConfig, options: LockOptions) -> Result<(), String>
     } else {
         None
     };
+    let active_interactive = if options.steel_mode {
+        InteractiveMode::Password
+    } else {
+        config.experience.interactive_mode
+    };
 
     let mut app = LatchApp {
         registry_state: RegistryState::new(&globals),
@@ -191,6 +220,7 @@ pub fn run_lock(config: LatchConfig, options: LockOptions) -> Result<(), String>
         audit_path,
         cache_dir,
         notes_path,
+        interactive_path,
         username,
         password: String::new(),
         visual_state: VisualState::Idle,
@@ -223,6 +253,16 @@ pub fn run_lock(config: LatchConfig, options: LockOptions) -> Result<(), String>
         palette_selected: 0,
         toast: None,
         last_live_refresh: now,
+        secret_tracker: SecretZoneTracker::default(),
+        camouflage_revealed: false,
+        ambient_mode: options.start_ambient,
+        active_interactive,
+        dial_value: 0,
+        dial_entered: Vec::new(),
+        piano_entered: Vec::new(),
+        piano_last_key: None,
+        pattern_entered: Vec::new(),
+        rhythm_stamps: Vec::new(),
         started_at: now,
         last_activity: now,
         last_frame_at: now.checked_sub(Duration::from_secs(1)).unwrap_or(now),
@@ -249,12 +289,12 @@ pub fn run_lock(config: LatchConfig, options: LockOptions) -> Result<(), String>
             "LOCK_START"
         },
         &format!(
-            "user={} mode={} preset={} backdrop={} monitors={} grace={}s",
+            "user={} mode={} interactive={} camo={} gfx={} grace={}s",
             app.username,
             app.config.security.auth_mode.as_str(),
-            app.config.effects.preset.as_str(),
-            app.config.effects.procedural_backdrop.as_str(),
-            app.config.monitors.mode.as_str(),
+            app.active_interactive.as_str(),
+            app.config.experience.camouflage.as_str(),
+            gfx.active_renderer.as_str(),
             options.grace_secs
         ),
     );
@@ -318,6 +358,16 @@ impl LatchApp {
         }
     }
 
+    fn cue(&self, cue: SoundCue) {
+        if !self.steel_mode {
+            play_cue(
+                self.config.experience.sound_profile,
+                self.config.experience.sound_volume,
+                cue,
+            );
+        }
+    }
+
     fn set_toast(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), Instant::now() + Duration::from_secs(3)));
         self.dirty = true;
@@ -335,6 +385,10 @@ impl LatchApp {
 
     fn mark_activity(&mut self) {
         self.last_activity = Instant::now();
+        if self.ambient_mode {
+            self.ambient_mode = false;
+            self.dirty = true;
+        }
     }
 
     fn refresh_live_data(&mut self) {
@@ -368,6 +422,12 @@ impl LatchApp {
             && self.battery.is_some_and(|b| !b.charging && b.percent <= 25)
     }
 
+    fn camouflage_active(&self) -> bool {
+        !self.steel_mode
+            && self.config.experience.camouflage != CamouflageMode::Off
+            && !self.camouflage_revealed
+    }
+
     fn in_burst_animation(&self) -> bool {
         if self.steel_mode {
             return self.dev_timeout.is_some();
@@ -382,10 +442,16 @@ impl LatchApp {
     }
 
     fn in_ambient_animation(&self) -> bool {
-        if self.steel_mode || self.battery_throttled() {
+        if self.steel_mode {
             return false;
         }
-        if !self.config.effects.needs_continuous_animation() {
+        if self.camouflage_active() {
+            return true;
+        }
+        if self.ambient_mode {
+            return false;
+        }
+        if self.battery_throttled() || !self.config.effects.needs_continuous_animation() {
             return false;
         }
         let drop_after = Duration::from_secs(self.config.performance.idle_drop_seconds);
@@ -490,12 +556,14 @@ impl LatchApp {
             height: 0,
             configured: false,
             backdrop: None,
+            depth_mask: None,
         });
         self.refresh_primary_flags();
         true
     }
 
     fn unlock_and_exit(&mut self, conn: &Connection, trigger_unlock_hook: bool) {
+        self.cue(SoundCue::Unlock);
         self.password.zeroize();
         if let Some(lock) = self.session_lock.take() {
             lock.unlock();
@@ -545,6 +613,7 @@ impl LatchApp {
     }
 
     fn record_auth_failure(&mut self) {
+        self.cue(SoundCue::Error);
         self.password.zeroize();
         self.verify_started = None;
         self.glitch_started = Some(Instant::now());
@@ -598,6 +667,24 @@ impl LatchApp {
             self.error_until = Some(Instant::now() + Duration::from_secs(2));
         }
         self.dirty = true;
+    }
+
+    fn verify_interactive_candidate(&mut self, conn: &Connection, candidate: &str) {
+        let mode = self.active_interactive;
+        match verify_interactive_secret(mode, candidate, &self.interactive_path) {
+            Ok(true) => {
+                self.audit("UNLOCK_G7", mode.as_str());
+                self.unlock_and_exit(conn, true);
+            }
+            Ok(false) => {
+                self.set_toast("Kombinasyon hatalı");
+                self.record_auth_failure();
+            }
+            Err(err) => {
+                self.set_toast(err);
+                self.record_auth_failure();
+            }
+        }
     }
 
     fn tick(&mut self, conn: &Connection) {
@@ -695,6 +782,20 @@ impl LatchApp {
             }
         }
 
+        // G10: Hareketsizlik sonrasi otomatik Ambient / Masa Saati gecisi
+        if !self.steel_mode
+            && !self.ambient_mode
+            && self.config.experience.ambient_after_seconds > 0
+            && self.password.is_empty()
+            && self.note_draft.is_none()
+            && !self.palette_open
+            && self.last_activity.elapsed()
+                >= Duration::from_secs(self.config.experience.ambient_after_seconds)
+        {
+            self.ambient_mode = true;
+            self.dirty = true;
+        }
+
         if let Some((started, total)) = self.grace {
             if started.elapsed() >= total {
                 self.grace = None;
@@ -724,6 +825,7 @@ impl LatchApp {
         }
 
         if !self.steel_mode
+            && !self.ambient_mode
             && (self.peek_open || self.config.live.show_perf_radar)
             && self.last_live_refresh.elapsed() >= Duration::from_secs(3)
             && self.last_activity.elapsed()
@@ -751,6 +853,8 @@ impl LatchApp {
             if self.last_frame_at.elapsed() >= ambient_interval {
                 self.dirty = true;
             }
+        } else if self.ambient_mode && self.last_frame_at.elapsed() >= Duration::from_secs(5) {
+            self.dirty = true;
         }
     }
 
@@ -876,6 +980,21 @@ impl LatchApp {
             palette_selected: self.palette_selected,
         };
 
+        let exp_view = ExperienceView {
+            camouflage: self.config.experience.camouflage,
+            camouflage_revealed: self.camouflage_revealed,
+            ambient_mode: self.ambient_mode,
+            invisible_input: self.config.experience.invisible_input,
+            interactive_mode: self.active_interactive,
+            dial_value: self.dial_value,
+            dial_entered: &self.dial_entered,
+            piano_entered: &self.piano_entered,
+            piano_last_key: self.piano_last_key,
+            pattern_entered: &self.pattern_entered,
+            rhythm_taps: self.rhythm_stamps.len(),
+            elapsed_secs: self.started_at.elapsed().as_secs_f32(),
+        };
+
         for entry in &mut self.surfaces {
             if !entry.configured || entry.width == 0 || entry.height == 0 {
                 continue;
@@ -910,6 +1029,15 @@ impl LatchApp {
                     );
                 }
 
+                if self.config.experience.depth_mask_path.is_some()
+                    && entry
+                        .depth_mask
+                        .as_ref()
+                        .is_none_or(|m| m.width() != entry.width || m.height() != entry.height)
+                {
+                    entry.depth_mask = assets.build_depth_mask(entry.width, entry.height);
+                }
+
                 let Some(backdrop) = entry.backdrop.as_ref() else {
                     continue;
                 };
@@ -935,6 +1063,8 @@ impl LatchApp {
                         grace_ratio,
                         status_override: status_override.as_deref(),
                         live: Some(&live_hud),
+                        depth_mask: entry.depth_mask.as_ref(),
+                        experience: Some(&exp_view),
                     };
                     render_lock_frame_with_fx(assets, &view, &self.config.effects, &fx)
                 }
@@ -1004,6 +1134,186 @@ impl LatchApp {
                 self.set_toast(err);
             }
         }
+    }
+
+    fn handle_interactive_key(&mut self, conn: &Connection, event: &KeyEvent) -> bool {
+        if self.active_interactive == InteractiveMode::Password {
+            return false;
+        }
+        if event.keysym == Keysym::Tab {
+            self.active_interactive = InteractiveMode::Password;
+            self.set_toast("Parola girişine geçildi");
+            return true;
+        }
+
+        match self.active_interactive {
+            InteractiveMode::Password => false,
+            InteractiveMode::SafeDial => {
+                match event.keysym {
+                    Keysym::Left | Keysym::h => {
+                        self.dial_value = (self.dial_value + 59) % 60;
+                        self.cue(SoundCue::DialTick);
+                        self.dirty = true;
+                    }
+                    Keysym::Right | Keysym::l => {
+                        self.dial_value = (self.dial_value + 1) % 60;
+                        self.cue(SoundCue::DialTick);
+                        self.dirty = true;
+                    }
+                    Keysym::space => {
+                        if self.dial_entered.len() < 6 {
+                            self.dial_entered.push(self.dial_value);
+                            self.cue(SoundCue::KeyClick);
+                            self.dirty = true;
+                        }
+                    }
+                    Keysym::BackSpace => {
+                        self.dial_entered.pop();
+                        self.dirty = true;
+                    }
+                    Keysym::Escape => {
+                        self.dial_entered.clear();
+                        self.dirty = true;
+                    }
+                    Keysym::Return | Keysym::KP_Enter => {
+                        let candidate = self
+                            .dial_entered
+                            .iter()
+                            .map(|n| format!("{n:02}"))
+                            .collect::<Vec<_>>()
+                            .join("-");
+                        self.dial_entered.clear();
+                        self.verify_interactive_candidate(conn, &candidate);
+                    }
+                    _ => {}
+                }
+                true
+            }
+            InteractiveMode::Piano => {
+                match event.keysym {
+                    Keysym::BackSpace => {
+                        self.piano_entered.pop();
+                        self.dirty = true;
+                    }
+                    Keysym::Escape => {
+                        self.piano_entered.clear();
+                        self.piano_last_key = None;
+                        self.dirty = true;
+                    }
+                    Keysym::Return | Keysym::KP_Enter => {
+                        let candidate = self.piano_entered.join("-");
+                        self.piano_entered.clear();
+                        self.piano_last_key = None;
+                        self.verify_interactive_candidate(conn, &candidate);
+                    }
+                    sym => {
+                        if let Some((semi, note_name)) = piano_key_for_sym(sym) {
+                            self.piano_last_key = Some(semi);
+                            if self.piano_entered.len() < 12 {
+                                self.piano_entered.push(note_name.to_owned());
+                            }
+                            self.cue(SoundCue::PianoNote(semi));
+                            self.dirty = true;
+                        }
+                    }
+                }
+                true
+            }
+            InteractiveMode::Pattern => {
+                match event.keysym {
+                    Keysym::BackSpace => {
+                        self.pattern_entered.pop();
+                        self.dirty = true;
+                    }
+                    Keysym::Escape => {
+                        self.pattern_entered.clear();
+                        self.dirty = true;
+                    }
+                    Keysym::Return | Keysym::KP_Enter => {
+                        let candidate: String = self
+                            .pattern_entered
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect();
+                        self.pattern_entered.clear();
+                        self.verify_interactive_candidate(conn, &candidate);
+                    }
+                    sym => {
+                        if let Some(digit) = digit_1_to_9(sym)
+                            && !self.pattern_entered.contains(&digit)
+                        {
+                            self.pattern_entered.push(digit);
+                            self.cue(SoundCue::KeyClick);
+                            self.dirty = true;
+                        }
+                    }
+                }
+                true
+            }
+            InteractiveMode::Rhythm => {
+                match event.keysym {
+                    Keysym::space => {
+                        if self.rhythm_stamps.len() < 16 {
+                            self.rhythm_stamps.push(Instant::now());
+                            self.cue(SoundCue::DialTick);
+                            self.dirty = true;
+                        }
+                    }
+                    Keysym::Escape | Keysym::BackSpace => {
+                        self.rhythm_stamps.clear();
+                        self.dirty = true;
+                    }
+                    Keysym::Return | Keysym::KP_Enter => {
+                        let intervals: Vec<u64> = self
+                            .rhythm_stamps
+                            .windows(2)
+                            .map(|w| w[1].saturating_duration_since(w[0]).as_millis() as u64)
+                            .collect();
+                        self.rhythm_stamps.clear();
+                        if let Some(q) = quantize_rhythm_ms(&intervals) {
+                            self.verify_interactive_candidate(conn, &q);
+                        } else {
+                            self.set_toast("En az 3 vuruş yapın");
+                        }
+                    }
+                    _ => {}
+                }
+                true
+            }
+        }
+    }
+}
+
+fn piano_key_for_sym(sym: Keysym) -> Option<(u8, &'static str)> {
+    match sym {
+        Keysym::a | Keysym::A => Some((0, "C")),
+        Keysym::w | Keysym::W => Some((1, "C#")),
+        Keysym::s | Keysym::S => Some((2, "D")),
+        Keysym::e | Keysym::E => Some((3, "D#")),
+        Keysym::d | Keysym::D => Some((4, "E")),
+        Keysym::f | Keysym::F => Some((5, "F")),
+        Keysym::t | Keysym::T => Some((6, "F#")),
+        Keysym::g | Keysym::G => Some((7, "G")),
+        Keysym::y | Keysym::Y => Some((8, "G#")),
+        Keysym::h | Keysym::H => Some((9, "A")),
+        Keysym::u | Keysym::U => Some((10, "A#")),
+        Keysym::j | Keysym::J => Some((11, "B")),
+        _ => None,
+    }
+}
+
+fn digit_1_to_9(sym: Keysym) -> Option<u8> {
+    match sym {
+        Keysym::_1 | Keysym::KP_1 => Some(1),
+        Keysym::_2 | Keysym::KP_2 => Some(2),
+        Keysym::_3 | Keysym::KP_3 => Some(3),
+        Keysym::_4 | Keysym::KP_4 => Some(4),
+        Keysym::_5 | Keysym::KP_5 => Some(5),
+        Keysym::_6 | Keysym::KP_6 => Some(6),
+        Keysym::_7 | Keysym::KP_7 => Some(7),
+        Keysym::_8 | Keysym::KP_8 => Some(8),
+        Keysym::_9 | Keysym::KP_9 => Some(9),
+        _ => None,
     }
 }
 
@@ -1178,15 +1488,12 @@ impl PointerHandler for LatchApp {
         if !events.is_empty() {
             self.mark_activity();
         }
-        if self.grace.is_none() {
-            return;
-        }
         for event in events {
             match event.kind {
                 PointerEventKind::Enter { .. } => {
                     self.pointer_anchor = Some(event.position);
                 }
-                PointerEventKind::Motion { .. } => {
+                PointerEventKind::Motion { .. } if self.grace.is_some() => {
                     if !self.can_grace_unlock(350) {
                         self.pointer_anchor = Some(event.position);
                         continue;
@@ -1202,10 +1509,49 @@ impl PointerHandler for LatchApp {
                         self.pointer_anchor = Some(event.position);
                     }
                 }
-                PointerEventKind::Press { .. } if self.can_grace_unlock(250) => {
-                    self.audit("UNLOCK_GRACE", "pointer_click");
-                    self.unlock_and_exit(conn, true);
-                    return;
+                PointerEventKind::Axis { vertical, .. }
+                    if self.active_interactive == InteractiveMode::SafeDial =>
+                {
+                    if vertical.discrete < 0 || vertical.absolute < -0.5 {
+                        self.dial_value = (self.dial_value + 1) % 60;
+                        self.cue(SoundCue::DialTick);
+                        self.dirty = true;
+                    } else if vertical.discrete > 0 || vertical.absolute > 0.5 {
+                        self.dial_value = (self.dial_value + 59) % 60;
+                        self.cue(SoundCue::DialTick);
+                        self.dirty = true;
+                    }
+                }
+                PointerEventKind::Press { .. } => {
+                    if self.can_grace_unlock(250) {
+                        self.audit("UNLOCK_GRACE", "pointer_click");
+                        self.unlock_and_exit(conn, true);
+                        return;
+                    }
+                    // G2: Duvar kagidinda gizli tiklama sirasi kontrolu
+                    if !self.steel_mode && self.config.experience.secret_zones.len() >= 2 {
+                        let dims = self
+                            .surfaces
+                            .iter()
+                            .find(|s| s.surface.wl_surface() == &event.surface)
+                            .map(|s| (s.width, s.height));
+                        if let Some((w, h)) = dims
+                            && w > 0
+                            && h > 0
+                        {
+                            let nx = (event.position.0 as f32 / w as f32).clamp(0.0, 1.0);
+                            let ny = (event.position.1 as f32 / h as f32).clamp(0.0, 1.0);
+                            if self.secret_tracker.record_click(
+                                &self.config.experience.secret_zones,
+                                nx,
+                                ny,
+                            ) {
+                                self.audit("UNLOCK_G2_ZONES", "secret_click_sequence");
+                                self.unlock_and_exit(conn, true);
+                                return;
+                            }
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -1244,7 +1590,11 @@ impl KeyboardHandler for LatchApp {
         _serial: u32,
         event: KeyEvent,
     ) {
+        let was_ambient = self.ambient_mode;
         self.mark_activity();
+        if was_ambient {
+            return;
+        }
 
         if self.can_grace_unlock(250) {
             self.audit("UNLOCK_GRACE", "key_press");
@@ -1252,7 +1602,20 @@ impl KeyboardHandler for LatchApp {
             return;
         }
 
-        // S4: Kapiya Not Birak modu aktifse girisi oraya yonlendir
+        // G6: Kamufle ekrani aciksa Ctrl+G veya normal tusla kilidi goster
+        if self.camouflage_active() {
+            if self.modifiers.ctrl && matches!(event.keysym, Keysym::g | Keysym::G) {
+                self.camouflage_revealed = true;
+                self.dirty = true;
+                return;
+            }
+            if !self.modifiers.ctrl && !self.modifiers.alt {
+                self.camouflage_revealed = true;
+                self.dirty = true;
+                return;
+            }
+        }
+
         if let Some(mut draft) = self.note_draft.take() {
             match event.keysym {
                 Keysym::Escape => {
@@ -1290,7 +1653,6 @@ impl KeyboardHandler for LatchApp {
             return;
         }
 
-        // P3: Beyaz Listeli Mini Komut Paleti aktifse
         if self.palette_open {
             let count = self.config.live.commands.len().min(6);
             match event.keysym {
@@ -1333,9 +1695,20 @@ impl KeyboardHandler for LatchApp {
             return;
         }
 
-        // Canli sistem kisayollari (yalnizca Ctrl kombinasyonlari, parolayi etkilemez)
         if self.modifiers.ctrl && !self.steel_mode {
             match event.keysym {
+                Keysym::g | Keysym::G
+                    if self.config.experience.camouflage != CamouflageMode::Off =>
+                {
+                    self.camouflage_revealed = !self.camouflage_revealed;
+                    self.dirty = true;
+                    return;
+                }
+                Keysym::a | Keysym::A => {
+                    self.ambient_mode = !self.ambient_mode;
+                    self.dirty = true;
+                    return;
+                }
                 Keysym::p | Keysym::P if self.config.live.allow_peek_window => {
                     self.peek_open = !self.peek_open;
                     if self.peek_open {
@@ -1375,12 +1748,24 @@ impl KeyboardHandler for LatchApp {
             }
         }
 
+        if self.handle_interactive_key(conn, &event) {
+            return;
+        }
+
         match event.keysym {
+            Keysym::Tab
+                if !self.steel_mode
+                    && self.config.experience.interactive_mode != InteractiveMode::Password =>
+            {
+                self.active_interactive = self.config.experience.interactive_mode;
+                self.dirty = true;
+            }
             Keysym::Return | Keysym::KP_Enter => {
                 self.submit_password();
             }
             Keysym::Escape => {
                 self.password.zeroize();
+                self.secret_tracker.reset();
                 self.visual_state = VisualState::Idle;
                 self.error_until = None;
                 self.dirty = true;
@@ -1391,6 +1776,7 @@ impl KeyboardHandler for LatchApp {
                 } else {
                     self.password.pop();
                 }
+                self.cue(SoundCue::KeyClick);
                 self.visual_state = VisualState::Idle;
                 self.dirty = true;
             }
@@ -1407,6 +1793,7 @@ impl KeyboardHandler for LatchApp {
                     let clean: String = text.chars().filter(|c| !c.is_control()).collect();
                     if !clean.is_empty() {
                         self.password.push_str(&clean);
+                        self.cue(SoundCue::KeyClick);
                         self.visual_state = VisualState::Idle;
                         self.error_until = None;
                         self.dirty = true;
@@ -1474,6 +1861,7 @@ impl SessionLockHandler for LatchApp {
                     entry.width = configure.new_size.0;
                     entry.height = configure.new_size.1;
                     entry.backdrop = None;
+                    entry.depth_mask = None;
                 }
                 entry.configured = true;
             }
