@@ -61,13 +61,7 @@ pub fn encode_greetd_frame(json_payload: &str) -> Vec<u8> {
     frame
 }
 
-pub fn send_greetd_request(socket_path: &Path, json_payload: &str) -> Result<GreetdReply, String> {
-    let mut stream = UnixStream::connect(socket_path)
-        .map_err(|err| format!("GREETD_SOCK baglantisi kurulamadi: {err}"))?;
-    let timeout = Some(Duration::from_secs(5));
-    let _ = stream.set_read_timeout(timeout);
-    let _ = stream.set_write_timeout(timeout);
-
+fn send_on_stream(stream: &mut UnixStream, json_payload: &str) -> Result<GreetdReply, String> {
     let frame = encode_greetd_frame(json_payload);
     stream
         .write_all(&frame)
@@ -90,17 +84,32 @@ pub fn send_greetd_request(socket_path: &Path, json_payload: &str) -> Result<Gre
     parse_greetd_reply(&text)
 }
 
+pub fn send_greetd_request(socket_path: &Path, json_payload: &str) -> Result<GreetdReply, String> {
+    let mut stream = UnixStream::connect(socket_path)
+        .map_err(|err| format!("GREETD_SOCK baglantisi kurulamadi: {err}"))?;
+    let timeout = Some(Duration::from_secs(5));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    send_on_stream(&mut stream, json_payload)
+}
+
 pub fn authenticate_and_start_greetd_session(
     socket_path: &Path,
     username: &str,
     password: &str,
     session_cmd: &[String],
 ) -> Result<(), String> {
+    let mut stream = UnixStream::connect(socket_path)
+        .map_err(|err| format!("GREETD_SOCK baglantisi kurulamadi: {err}"))?;
+    let timeout = Some(Duration::from_secs(5));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+
     let create_req = format!(
         r#"{{"type":"create_session","username":"{}"}}"#,
         escape_json(username)
     );
-    let mut reply = send_greetd_request(socket_path, &create_req)?;
+    let mut reply = send_on_stream(&mut stream, &create_req)?;
 
     let mut sent_password = false;
     loop {
@@ -116,10 +125,10 @@ pub fn authenticate_and_start_greetd_session(
                 } else {
                     r#"{"type":"post_auth_message_response"}"#.to_owned()
                 };
-                reply = send_greetd_request(socket_path, &response_json)?;
+                reply = send_on_stream(&mut stream, &response_json)?;
             }
             GreetdReply::Error { description, .. } => {
-                let _ = send_greetd_request(socket_path, r#"{"type":"cancel_session"}"#);
+                let _ = send_on_stream(&mut stream, r#"{"type":"cancel_session"}"#);
                 return Err(format!("greetd kimlik dogrulama hatasi: {description}"));
             }
         }
@@ -131,7 +140,7 @@ pub fn authenticate_and_start_greetd_session(
         .collect::<Vec<_>>()
         .join(",");
     let start_req = format!(r#"{{"type":"start_session","cmd":[{cmd_array}],"env":[]}}"#);
-    match send_greetd_request(socket_path, &start_req)? {
+    match send_on_stream(&mut stream, &start_req)? {
         GreetdReply::Success => Ok(()),
         GreetdReply::Error { description, .. } => {
             Err(format!("greetd oturum baslatma hatasi: {description}"))
@@ -203,6 +212,9 @@ fn extract_json_str(json: &str, key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::os::unix::net::UnixListener;
+    use std::thread;
 
     #[test]
     fn l3_greetd_framing_and_parser() {
@@ -231,5 +243,51 @@ mod tests {
             .unwrap(),
             GreetdReply::Error { .. }
         ));
+    }
+
+    #[test]
+    fn l3_greetd_full_handshake_over_single_socket() {
+        let sock =
+            std::env::temp_dir().join(format!("latch_test_greetd_{}.sock", std::process::id()));
+        let _ = fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let read_frame = |c: &mut UnixStream| -> String {
+                let mut lb = [0_u8; 4];
+                c.read_exact(&mut lb).unwrap();
+                let mut buf = vec![0_u8; u32::from_ne_bytes(lb) as usize];
+                c.read_exact(&mut buf).unwrap();
+                String::from_utf8(buf).unwrap()
+            };
+
+            let req1 = read_frame(&mut conn);
+            assert!(req1.contains("create_session") && req1.contains("undetox"));
+            conn.write_all(&encode_greetd_frame(
+                r#"{"type":"auth_message","auth_message_type":"secret","auth_message":"Password:"}"#,
+            ))
+            .unwrap();
+
+            let req2 = read_frame(&mut conn);
+            assert!(req2.contains("post_auth_message_response") && req2.contains("sifre123"));
+            conn.write_all(&encode_greetd_frame(r#"{"type":"success"}"#))
+                .unwrap();
+
+            let req3 = read_frame(&mut conn);
+            assert!(req3.contains("start_session") && req3.contains("niri-session"));
+            conn.write_all(&encode_greetd_frame(r#"{"type":"success"}"#))
+                .unwrap();
+        });
+
+        let res = authenticate_and_start_greetd_session(
+            &sock,
+            "undetox",
+            "sifre123",
+            &["niri-session".into()],
+        );
+        server.join().unwrap();
+        let _ = fs::remove_file(&sock);
+        assert!(res.is_ok(), "greetd el sikismasi basarili olmali: {res:?}");
     }
 }
